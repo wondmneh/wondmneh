@@ -1,0 +1,405 @@
+//@version=5
+// ICT "A+" setup for the 5-minute chart. Every rule is mechanical so it can be tested:
+//
+//   Bias          HTF candle closed above the prior candle's high = bullish, below its low = bearish,
+//                 inside = keep the previous bias. Only closed daily / 4H candles are used (no repaint).
+//   Liquidity     Previous-day high/low, Asia range high/low, London session high/low.
+//   Sweep         Inside a killzone, price trades through one of those levels for the first time.
+//   MSS           A candle closes through the most recent confirmed swing (pivot) against the sweep.
+//   Displacement  That same candle's body is >= N x ATR(14).
+//   FVG           3-candle gap in the trade direction, formed between the sweep and one bar after the MSS.
+//   Order block   Last opposite-colour candle before the MSS candle (full high-low range).
+//   Entry         First touch of the FVG / OB where it overlaps the OTE band (62-79% of the sweep-to-high leg)
+//                 and/or the correct premium/discount half.
+//   Stop          Beyond the sweep extreme plus a buffer.
+//   Target        Nearest untaken opposite liquidity level that pays at least the minimum R. No such level = no trade.
+indicator("ICT A+ Setup 5m (Sweep + MSS + FVG/OB + OTE)", "ICT A+ 5m", overlay = true, max_bars_back = 500, max_lines_count = 500, max_boxes_count = 300, max_labels_count = 500)
+
+// ───────── Inputs
+string GB = "Bias"
+string GS = "Sessions (in the timezone below)"
+string GM = "Sweep / MSS / displacement"
+string GE = "Entry"
+string GR = "Risk"
+string GV = "Display"
+
+string biasMode = input.string("Daily + 4H agree", "Bias filter", options = ["Daily + 4H agree", "Daily only", "4H only", "Off"], group = GB)
+
+string tz       = input.string("America/New_York", "Timezone", group = GS)
+bool   useKz1   = input.bool(true, "London killzone", inline = "k1", group = GS)
+string kz1      = input.session("0200-0500", "", inline = "k1", group = GS)
+bool   useKz2   = input.bool(true, "NY AM killzone", inline = "k2", group = GS)
+string kz2      = input.session("0700-1000", "", inline = "k2", group = GS)
+bool   useKz3   = input.bool(false, "NY PM killzone", inline = "k3", group = GS)
+string kz3      = input.session("1330-1600", "", inline = "k3", group = GS)
+string asiaSess = input.session("2000-0000", "Asia range (liquidity)", group = GS)
+string lonSess  = input.session("0200-0500", "London session (liquidity)", group = GS)
+
+int    swingLen     = input.int(2, "Swing pivot length (bars each side)", minval = 1, group = GM)
+float  dispMult     = input.float(1.0, "Displacement: MSS candle body >= x ATR(14)", minval = 0.0, step = 0.1, group = GM)
+int    maxMssBars   = input.int(20, "Max bars from sweep to MSS", minval = 1, group = GM)
+int    maxEntryBars = input.int(24, "Max bars from MSS to entry", minval = 1, group = GM)
+
+string zoneMode  = input.string("FVG", "Entry zone", options = ["FVG", "Order block", "FVG or order block"], group = GE)
+float  fvgMinAtr = input.float(0.0, "Min FVG size (x ATR)", minval = 0.0, step = 0.05, group = GE)
+bool   useOTE    = input.bool(true, "Require OTE band", group = GE)
+float  oteMin    = input.float(0.62, "OTE from", minval = 0.0, maxval = 1.0, step = 0.01, group = GE)
+float  oteMax    = input.float(0.79, "OTE to", minval = 0.0, maxval = 1.0, step = 0.01, group = GE)
+bool   usePD     = input.bool(true, "Require correct premium/discount half", group = GE)
+
+int    stopBufTicks = input.int(2, "Stop buffer beyond sweep (ticks)", minval = 0, group = GR)
+float  minRR        = input.float(2.0, "Minimum R to target", minval = 0.1, step = 0.1, group = GR)
+bool   rrFallback   = input.bool(false, "No liquidity target: use fixed minimum-R target instead of skipping", group = GR)
+int    costTicks    = input.int(2, "Round-trip spread + slippage (ticks)", minval = 0, group = GR)
+int    maxHold      = input.int(0, "Max bars in trade (0 = until stop/target)", minval = 0, group = GR)
+
+bool showLevels = input.bool(true, "Liquidity levels", group = GV)
+bool showKz     = input.bool(true, "Killzone background", group = GV)
+bool showStats  = input.bool(true, "Stats table", group = GV)
+
+bool useFVG = zoneMode != "Order block"
+bool useOB  = zoneMode != "FVG"
+
+// ───────── Bias (closed HTF candles only)
+f_bias() =>
+    var int b = 0
+    if close > high[1]
+        b := 1
+    else if close < low[1]
+        b := -1
+    b
+
+int dBias  = request.security(syminfo.tickerid, "D", f_bias()[1], lookahead = barmerge.lookahead_on)
+int h4Bias = request.security(syminfo.tickerid, "240", f_bias()[1], lookahead = barmerge.lookahead_on)
+int bias   = biasMode == "Daily only" ? dBias : biasMode == "4H only" ? h4Bias : dBias == h4Bias ? dBias : 0
+bool longOK  = biasMode == "Off" or bias == 1
+bool shortOK = biasMode == "Off" or bias == -1
+
+// ───────── Sessions and liquidity levels
+f_inSess(string s) =>
+    not na(time(timeframe.period, s, tz))
+
+// High/low of a session, published only once the session has closed and cleared when the next one opens.
+f_sessionHL(bool inS) =>
+    var float curH = na
+    var float curL = na
+    var float doneH = na
+    var float doneL = na
+    bool ended = false
+    if inS
+        if not inS[1]
+            curH := high
+            curL := low
+            doneH := na
+            doneL := na
+        else
+            curH := math.max(curH, high)
+            curL := math.min(curL, low)
+    else if inS[1]
+        doneH := curH
+        doneL := curL
+        ended := true
+    [doneH, doneL, ended]
+
+bool inKZ = (useKz1 and f_inSess(kz1)) or (useKz2 and f_inSess(kz2)) or (useKz3 and f_inSess(kz3))
+
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[asiaH, asiaL, asiaEnded] = f_sessionHL(f_inSess(asiaSess))
+[lonH, lonL, lonEnded]    = f_sessionHL(f_inSess(lonSess))
+bool newDay = timeframe.change("D")
+
+var float[]  bsl      = array.new_float(3, na)
+var float[]  ssl      = array.new_float(3, na)
+var bool[]   bslTaken = array.new_bool(3, false)
+var bool[]   sslTaken = array.new_bool(3, false)
+var string[] bslName  = array.from("PDH", "Asia H", "London H")
+var string[] sslName  = array.from("PDL", "Asia L", "London L")
+
+array.set(bsl, 0, pdh)
+array.set(ssl, 0, pdl)
+array.set(bsl, 1, asiaH)
+array.set(ssl, 1, asiaL)
+array.set(bsl, 2, lonH)
+array.set(ssl, 2, lonL)
+if newDay
+    array.set(bslTaken, 0, false)
+    array.set(sslTaken, 0, false)
+if asiaEnded
+    array.set(bslTaken, 1, false)
+    array.set(sslTaken, 1, false)
+if lonEnded
+    array.set(bslTaken, 2, false)
+    array.set(sslTaken, 2, false)
+
+// Marks every level this bar traded through for the first time; returns one of them, or -1.
+f_take(float[] lv, bool[] tk, bool isHigh) =>
+    int idx = -1
+    for i = 0 to array.size(lv) - 1
+        float p = array.get(lv, i)
+        if not na(p) and not array.get(tk, i) and (isHigh ? high > p : low < p)
+            array.set(tk, i, true)
+            idx := i
+    idx
+
+int sslIdx = f_take(ssl, sslTaken, false)
+int bslIdx = f_take(bsl, bslTaken, true)
+
+// ───────── Structure helpers
+float atr = ta.atr(14)
+float ph  = ta.pivothigh(high, swingLen, swingLen)
+float pl  = ta.pivotlow(low, swingLen, swingLen)
+var float swingH    = na
+var float swingL    = na
+var int   swingHBar = na
+var int   swingLBar = na
+if not na(ph)
+    swingH := ph
+    swingHBar := bar_index - swingLen
+if not na(pl)
+    swingL := pl
+    swingLBar := bar_index - swingLen
+
+bool bullFvg = low > high[2] and low - high[2] >= fvgMinAtr * atr
+bool bearFvg = high < low[2] and low[2] - high >= fvgMinAtr * atr
+
+f_findOB(int d, int maxBack) =>
+    float t = na
+    float b = na
+    for i = 1 to maxBack
+        if (d == 1 and close[i] < open[i]) or (d == -1 and close[i] > open[i])
+            t := high[i]
+            b := low[i]
+            break
+    [t, b]
+
+// Fill price if this bar touches the part of the zone inside the allowed band, else na.
+f_fill(float zTop, float zBot, float bHi, float bLo, int d) =>
+    float fill = na
+    if not na(zTop) and not na(zBot)
+        float iTop = math.min(zTop, bHi)
+        float iBot = math.max(zBot, bLo)
+        if iTop >= iBot
+            if d == 1 and low <= iTop
+                float f = math.min(open, iTop)
+                fill := f >= iBot ? f : na
+            else if d == -1 and high >= iBot
+                float f = math.max(open, iBot)
+                fill := f <= iTop ? f : na
+    fill
+
+// Nearest untaken opposite level paying at least minRR.
+f_target(float[] lv, bool[] tk, float entry, float risk, int d) =>
+    float best = na
+    for i = 0 to array.size(lv) - 1
+        float p = array.get(lv, i)
+        if not na(p) and not array.get(tk, i)
+            if (p - entry) * d / risk >= minRR and (na(best) or (p - best) * d < 0)
+                best := p
+    best
+
+f_box(float top, float bot, color c) =>
+    box.new(bar_index, top, bar_index + maxEntryBars, bot, border_color = color.new(c, 40), bgcolor = color.new(c, 85))
+
+// ───────── State machine: 0 idle, 1 swept (waiting for MSS), 2 armed (waiting for entry), 3 in trade
+var int    state     = 0
+var int    dir       = 0
+var float  ext       = na   // sweep extreme
+var float  legX      = na   // far end of the leg away from the sweep
+var int    sweepBar  = na
+var int    mssBar    = na
+var string sweepName = ""
+var float  fvgTop    = na
+var float  fvgBot    = na
+var float  obTop     = na
+var float  obBot     = na
+
+var float entryPx  = na
+var float stopPx   = na
+var float tgtPx    = na
+var float riskPx   = na
+var int   entryBar = na
+var line  entryLn  = na
+var line  stopLn   = na
+var line  tgtLn    = na
+
+var int   nTrades  = 0
+var int   nWins    = 0
+var float sumR     = 0.0
+var int   nSkipped = 0
+
+bool evSweep = false
+bool evArmed = false
+bool evLong  = false
+bool evShort = false
+
+color upCol = color.teal
+color dnCol = color.red
+
+// 2: armed. Entry is checked against zones known before this bar.
+if state == 2 and bar_index > mssBar
+    float rng      = math.abs(legX - ext)
+    float nearEdge = useOTE ? legX - dir * oteMin * rng : usePD ? legX - dir * 0.5 * rng : legX
+    float farEdge  = useOTE ? legX - dir * oteMax * rng : ext
+    float bHi      = math.max(nearEdge, farEdge)
+    float bLo      = math.min(nearEdge, farEdge)
+    float fillF    = f_fill(fvgTop, fvgBot, bHi, bLo, dir)
+    float fillO    = f_fill(obTop, obBot, bHi, bLo, dir)
+    float fill     = na(fillF) ? fillO : fillF
+    bool  broken   = dir == 1 ? low < ext : high > ext
+    if not na(fill)
+        float stp  = ext - dir * stopBufTicks * syminfo.mintick
+        float risk = math.abs(fill - stp)
+        float tgt  = na
+        if risk > 0
+            tgt := dir == 1 ? f_target(bsl, bslTaken, fill, risk, 1) : f_target(ssl, sslTaken, fill, risk, -1)
+            if na(tgt) and rrFallback
+                tgt := fill + dir * minRR * risk
+        if na(tgt)
+            nSkipped += 1
+            state := 0
+        else
+            entryPx  := fill
+            stopPx   := stp
+            tgtPx    := tgt
+            riskPx   := risk
+            entryBar := bar_index
+            state    := 3
+            evLong   := dir == 1
+            evShort  := dir == -1
+            entryLn  := line.new(bar_index, fill, bar_index + 1, fill, color = color.gray, width = 2)
+            stopLn   := line.new(bar_index, stp, bar_index + 1, stp, color = dnCol, width = 2)
+            tgtLn    := line.new(bar_index, tgt, bar_index + 1, tgt, color = upCol, width = 2)
+            string txt = (dir == 1 ? "LONG " : "SHORT ") + str.tostring(fill, format.mintick) + "\nSL " + str.tostring(stp, format.mintick) + "\nTP " + str.tostring(tgt, format.mintick) + " (" + str.tostring(math.abs(tgt - fill) / risk, "#.##") + "R)"
+            label.new(bar_index, dir == 1 ? low : high, txt, style = dir == 1 ? label.style_label_up : label.style_label_down, color = dir == 1 ? upCol : dnCol, textcolor = color.white, size = size.small)
+    else if broken or bar_index - mssBar > maxEntryBars
+        state := 0
+    else
+        // The FVG left by the MSS candle is only complete one bar later.
+        if useFVG and na(fvgTop) and bar_index == mssBar + 1
+            if dir == 1 and bullFvg
+                fvgTop := low
+                fvgBot := high[2]
+                f_box(fvgTop, fvgBot, upCol)
+            else if dir == -1 and bearFvg
+                fvgTop := low[2]
+                fvgBot := high
+                f_box(fvgTop, fvgBot, dnCol)
+        legX := dir == 1 ? math.max(legX, high) : math.min(legX, low)
+        if bar_index > mssBar and na(fvgTop) and na(obTop)
+            state := 0
+
+// 3: in trade. A bar that hits both stop and target counts as a loss; the entry bar can stop out but not win.
+if state == 3
+    bool stopHit = dir == 1 ? low <= stopPx : high >= stopPx
+    bool tgtHit  = bar_index > entryBar and (dir == 1 ? high >= tgtPx : low <= tgtPx)
+    bool timeUp  = maxHold > 0 and bar_index - entryBar >= maxHold
+    line.set_x2(entryLn, bar_index)
+    line.set_x2(stopLn, bar_index)
+    line.set_x2(tgtLn, bar_index)
+    if stopHit or tgtHit or timeUp
+        float gapStop = bar_index > entryBar ? (dir == 1 ? math.min(open, stopPx) : math.max(open, stopPx)) : stopPx
+        float exitPx  = stopHit ? gapStop : tgtHit ? tgtPx : close
+        float r       = ((exitPx - entryPx) * dir - costTicks * syminfo.mintick) / riskPx
+        nTrades += 1
+        sumR += r
+        if r > 0
+            nWins += 1
+        label.new(bar_index, exitPx, str.tostring(r, "#.##") + "R", style = label.style_label_left, color = r > 0 ? upCol : dnCol, textcolor = color.white, size = size.small)
+        state := 0
+
+// 0: idle. A first-time sweep inside a killzone, in the bias direction, starts a setup.
+if state == 0 and inKZ
+    if sslIdx >= 0 and longOK
+        state     := 1
+        dir       := 1
+        ext       := low
+        legX      := high
+        sweepName := array.get(sslName, sslIdx)
+    else if bslIdx >= 0 and shortOK
+        state     := 1
+        dir       := -1
+        ext       := high
+        legX      := low
+        sweepName := array.get(bslName, bslIdx)
+    if state == 1
+        sweepBar := bar_index
+        fvgTop   := na
+        fvgBot   := na
+        obTop    := na
+        obBot    := na
+        evSweep  := true
+        label.new(bar_index, ext, "Sweep " + sweepName, style = dir == 1 ? label.style_label_up : label.style_label_down, color = color.new(color.orange, 20), textcolor = color.white, size = size.tiny)
+
+// 1: swept. Wait for a displacement candle to close through the last swing (MSS).
+if state == 1
+    bool newExt = dir == 1 ? low < ext : high > ext
+    if newExt
+        ext    := dir == 1 ? low : high
+        legX   := dir == 1 ? high : low
+        fvgTop := na
+        fvgBot := na
+    else
+        legX := dir == 1 ? math.max(legX, high) : math.min(legX, low)
+    if useFVG and bar_index - 1 >= sweepBar
+        if dir == 1 and bullFvg
+            fvgTop := low
+            fvgBot := high[2]
+        else if dir == -1 and bearFvg
+            fvgTop := low[2]
+            fvgBot := high
+    float ref       = dir == 1 ? swingH : swingL
+    bool  brk       = dir == 1 ? close > ref and close[1] <= ref : close < ref and close[1] >= ref
+    bool  displaced = math.abs(close - open) >= dispMult * atr[1]
+    if brk and displaced
+        state   := 2
+        mssBar  := bar_index
+        evArmed := true
+        line.new(dir == 1 ? swingHBar : swingLBar, ref, bar_index, ref, color = dir == 1 ? upCol : dnCol, style = line.style_dashed)
+        label.new(bar_index, ref, "MSS", style = label.style_none, textcolor = dir == 1 ? upCol : dnCol, size = size.tiny)
+        if useOB
+            [t, b] = f_findOB(dir, math.max(1, math.min(bar_index - sweepBar + 3, 50)))
+            obTop := t
+            obBot := b
+            if not na(obTop)
+                f_box(obTop, obBot, color.purple)
+        if not na(fvgTop)
+            f_box(fvgTop, fvgBot, dir == 1 ? upCol : dnCol)
+    else if bar_index - sweepBar > maxMssBars
+        state := 0
+
+// ───────── Display
+f_lvlColor(float v, color c) =>
+    not showLevels or ta.change(v) != 0 ? na : c
+
+plot(pdh, "PDH", f_lvlColor(pdh, color.new(color.red, 30)), style = plot.style_linebr)
+plot(pdl, "PDL", f_lvlColor(pdl, color.new(color.teal, 30)), style = plot.style_linebr)
+plot(asiaH, "Asia high", f_lvlColor(asiaH, color.new(color.orange, 30)), style = plot.style_linebr)
+plot(asiaL, "Asia low", f_lvlColor(asiaL, color.new(color.orange, 30)), style = plot.style_linebr)
+plot(lonH, "London high", f_lvlColor(lonH, color.new(color.blue, 30)), style = plot.style_linebr)
+plot(lonL, "London low", f_lvlColor(lonL, color.new(color.blue, 30)), style = plot.style_linebr)
+bgcolor(showKz and inKZ ? color.new(color.blue, 93) : na, title = "Killzone")
+
+f_biasText(int b) =>
+    b == 1 ? "Bullish" : b == -1 ? "Bearish" : "Neutral"
+
+f_row(table t, int r, string k, string v, color c) =>
+    table.cell(t, 0, r, k, text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_right)
+
+var table stats = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 80), border_width = 1)
+if showStats and barstate.islast
+    bool tfOk = timeframe.isminutes and timeframe.multiplier <= 5
+    string st = state == 0 ? "Waiting for sweep" : state == 1 ? "Swept " + sweepName + ", waiting for MSS" : state == 2 ? "Armed, waiting for entry" : "In trade"
+    f_row(stats, 0, "Daily bias", f_biasText(dBias), dBias == 1 ? upCol : dBias == -1 ? dnCol : color.gray)
+    f_row(stats, 1, "4H bias", f_biasText(h4Bias), h4Bias == 1 ? upCol : h4Bias == -1 ? dnCol : color.gray)
+    f_row(stats, 2, "Killzone", inKZ ? "Active" : "Off", inKZ ? color.blue : color.gray)
+    f_row(stats, 3, "Status", tfOk ? st : "Use a 1-5 minute chart", tfOk ? color.white : color.orange)
+    f_row(stats, 4, "Closed trades", str.tostring(nTrades), color.white)
+    f_row(stats, 5, "Win rate", nTrades > 0 ? str.tostring(100.0 * nWins / nTrades, "#.#") + "%" : "-", color.white)
+    f_row(stats, 6, "Avg / total R (net)", nTrades > 0 ? str.tostring(sumR / nTrades, "#.##") + " / " + str.tostring(sumR, "#.##") : "-", sumR >= 0 ? upCol : dnCol)
+    f_row(stats, 7, "Skipped (no target at min R)", str.tostring(nSkipped), color.gray)
+
+alertcondition(evSweep, "A+ liquidity sweep", "ICT A+: liquidity sweep in killzone on {{ticker}}")
+alertcondition(evArmed, "A+ MSS with displacement", "ICT A+: MSS with displacement on {{ticker}}, waiting for entry zone")
+alertcondition(evLong, "A+ long entry", "ICT A+ LONG entry on {{ticker}} at {{close}}")
+alertcondition(evShort, "A+ short entry", "ICT A+ SHORT entry on {{ticker}} at {{close}}")
