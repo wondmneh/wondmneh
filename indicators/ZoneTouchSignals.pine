@@ -1,0 +1,202 @@
+//@version=6
+// Zone-Touch Signals: a rebuild of the behaviour seen in the reference video
+// (volumetric supply/demand blocks, BOS/CHoCH, MTF trend table, touch signals).
+//
+// Why signals cannot repaint:
+//   * A block is only created on a CLOSED bar, from pivots that are already confirmed.
+//   * A signal fires when price first trades into a block that existed before the bar opened.
+//     Within a bar `low` can only fall and `high` can only rise, so once the touch is true
+//     it stays true until the bar closes. The label is anchored to the block edge, not the
+//     candle, so it does not shift while the bar is still forming.
+//   * Higher-timeframe trend uses the previous HTF bar with lookahead, so it never changes
+//     after the fact.
+indicator("Zone-Touch Signals (non-repaint)", "ZoneTouch", overlay = true, max_bars_back = 500, max_boxes_count = 200, max_lines_count = 300, max_labels_count = 400)
+
+//--- Inputs
+swingLen   = input.int(5, "Swing length", minval = 2, tooltip = "Bars on each side of a swing high/low. Structure and blocks are confirmed this many bars after the swing.")
+maxBlocks  = input.int(3, "Max active blocks per side", minval = 1, maxval = 10)
+showStruct = input.bool(true, "Show BOS / CHoCH")
+showTable  = input.bool(true, "Show trend table")
+fastLen    = input.int(20, "Trend EMA fast", minval = 1, group = "Trend table")
+slowLen    = input.int(50, "Trend EMA slow", minval = 2, group = "Trend table")
+tf1        = input.timeframe("15", "Timeframe 1", group = "Trend table")
+tf2        = input.timeframe("60", "Timeframe 2", group = "Trend table")
+tf3        = input.timeframe("240", "Timeframe 3", group = "Trend table")
+tf4        = input.timeframe("D", "Timeframe 4", group = "Trend table")
+bullCol    = input.color(#22d3ee, "Demand / bullish", group = "Colors")
+bearCol    = input.color(#f43f5e, "Supply / bearish", group = "Colors")
+
+//--- Types
+type Block
+    box   bx
+    line  mid
+    label txt
+    float top
+    float bottom
+    float vol
+    int   born
+    bool  isDemand
+    bool  fired
+
+var array<Block> demand = array.new<Block>()
+var array<Block> supply = array.new<Block>()
+
+//--- Helpers
+retire(Block b) =>
+    b.bx.set_extend(extend.none)
+    b.bx.set_right(bar_index)
+    b.bx.set_bgcolor(color.new(b.isDemand ? bullCol : bearCol, 92))
+    b.mid.delete()
+    b.txt.delete()
+
+// Block = the extreme candle of the pullback that preceded the structure break.
+newBlock(bool isDemand, int fromIdx) =>
+    int span = math.max(0, math.min(bar_index - fromIdx, 300))
+    int k = 0
+    float ext = isDemand ? low : high
+    for i = 0 to span
+        if isDemand ? low[i] < ext : high[i] > ext
+            ext := isDemand ? low[i] : high[i]
+            k := i
+    float top = high[k]
+    float bot = low[k]
+    float v = nz(volume[k]) + (k >= 1 ? nz(volume[k - 1]) : 0.0) + (k >= 2 ? nz(volume[k - 2]) : 0.0)
+    color c = isDemand ? bullCol : bearCol
+    float m = (top + bot) / 2
+    box bx = box.new(bar_index - k, top, bar_index, bot, border_color = color.new(c, 100), bgcolor = color.new(c, 78), extend = extend.right)
+    line ml = line.new(bar_index - k, m, bar_index, m, extend = extend.right, color = c, style = line.style_dashed)
+    label tx = label.new(bar_index + 10, m, "", style = label.style_none, textcolor = c, size = size.normal)
+    Block.new(bx, ml, tx, top, bot, v, bar_index, isDemand, false)
+
+addBlock(array<Block> blocks, Block b) =>
+    blocks.push(b)
+    if blocks.size() > maxBlocks
+        retire(blocks.shift())
+
+// Fires on the first trade into a block; drops blocks that a bar closes through.
+scan(array<Block> blocks) =>
+    bool sig = false
+    if blocks.size() > 0
+        for i = blocks.size() - 1 to 0
+            Block b = blocks.get(i)
+            if bar_index > b.born
+                bool touched = b.isDemand ? low <= b.top : high >= b.bottom
+                if touched and not b.fired
+                    b.fired := true
+                    sig := true
+                    if b.isDemand
+                        label.new(bar_index, b.top, "Buy", style = label.style_label_up, color = color.white, textcolor = color.black, size = size.small)
+                    else
+                        label.new(bar_index, b.bottom, "Sell", style = label.style_label_down, color = color.white, textcolor = color.black, size = size.small)
+                bool broken = barstate.isconfirmed and (b.isDemand ? close < b.bottom : close > b.top)
+                if broken
+                    retire(b)
+                    blocks.remove(i)
+    sig
+
+sumVol(array<Block> blocks) =>
+    float s = 0.0
+    for b in blocks
+        s += b.vol
+    s
+
+refresh(array<Block> blocks, float total) =>
+    for b in blocks
+        string pct = total > 0 ? str.tostring(math.round(100 * b.vol / total)) + "%" : "n/a"
+        b.txt.set_xy(bar_index + 10, (b.top + b.bottom) / 2)
+        b.txt.set_text(str.tostring(b.vol, format.volume) + " (" + pct + ")")
+
+//--- Market structure (confirmed pivots, breaks judged on bar close only)
+float ph = ta.pivothigh(high, swingLen, swingLen)
+float pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastHigh    = na
+var int   lastHighIdx = na
+var bool  highBroken  = true
+var float lastLow     = na
+var int   lastLowIdx  = na
+var bool  lowBroken   = true
+var int   trend       = 0
+
+if not na(ph)
+    lastHigh    := ph
+    lastHighIdx := bar_index - swingLen
+    highBroken  := false
+if not na(pl)
+    lastLow    := pl
+    lastLowIdx := bar_index - swingLen
+    lowBroken  := false
+
+bool bullBreak = barstate.isconfirmed and not highBroken and close > lastHigh
+bool bearBreak = barstate.isconfirmed and not lowBroken and close < lastLow
+
+if bullBreak
+    if showStruct
+        line.new(lastHighIdx, lastHigh, bar_index, lastHigh, color = bullCol, style = line.style_dashed)
+        label.new(int((lastHighIdx + bar_index) / 2), lastHigh, trend == 1 ? "BOS" : "CHoCH", style = label.style_none, textcolor = bullCol, size = size.tiny)
+    addBlock(demand, newBlock(true, lastHighIdx))
+    trend      := 1
+    highBroken := true
+
+if bearBreak
+    if showStruct
+        line.new(lastLowIdx, lastLow, bar_index, lastLow, color = bearCol, style = line.style_dashed)
+        label.new(int((lastLowIdx + bar_index) / 2), lastLow, trend == -1 ? "BOS" : "CHoCH", style = label.style_none, textcolor = bearCol, size = size.tiny)
+    addBlock(supply, newBlock(false, lastLowIdx))
+    trend     := -1
+    lowBroken := true
+
+//--- Signals
+bool buySignal  = scan(demand)
+bool sellSignal = scan(supply)
+
+if barstate.islast
+    float total = sumVol(demand) + sumVol(supply)
+    refresh(demand, total)
+    refresh(supply, total)
+
+//--- Candle pattern, stored on bar close
+float body = math.abs(close - open)
+float rng  = high - low
+float upW  = high - math.max(open, close)
+float loW  = math.min(open, close) - low
+bool bullEngulf = close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bool bearEngulf = close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+bool hammer     = rng > 0 and loW >= 2 * body and upW <= 0.5 * body and body > 0
+bool star       = rng > 0 and upW >= 2 * body and loW <= 0.5 * body and body > 0
+bool doji       = rng > 0 and body <= 0.1 * rng
+
+var string pattern = "None"
+if barstate.isconfirmed
+    pattern := bullEngulf ? "Bullish Engulfing" : bearEngulf ? "Bearish Engulfing" : hammer ? "Hammer" : star ? "Shooting Star" : doji ? "Doji" : "None"
+
+//--- Higher-timeframe trend (last closed HTF bar, so it never repaints)
+trendPrev() =>
+    float f = ta.ema(close, fastLen)
+    float s = ta.ema(close, slowLen)
+    int t = f > s ? 1 : f < s ? -1 : 0
+    t[1]
+
+int t1 = request.security(syminfo.tickerid, tf1, trendPrev(), lookahead = barmerge.lookahead_on)
+int t2 = request.security(syminfo.tickerid, tf2, trendPrev(), lookahead = barmerge.lookahead_on)
+int t3 = request.security(syminfo.tickerid, tf3, trendPrev(), lookahead = barmerge.lookahead_on)
+int t4 = request.security(syminfo.tickerid, tf4, trendPrev(), lookahead = barmerge.lookahead_on)
+
+trendRow(table tb, int row, string tf, int t) =>
+    tb.cell(0, row, tf, text_color = color.white, text_size = size.small)
+    tb.cell(1, row, t > 0 ? "BULLISH" : t < 0 ? "BEARISH" : "NEUTRAL", text_color = t > 0 ? bullCol : t < 0 ? bearCol : color.gray, text_size = size.small)
+
+var table tbl = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 70), border_width = 1)
+if showTable and barstate.islast
+    trendRow(tbl, 0, tf1, t1)
+    trendRow(tbl, 1, tf2, t2)
+    trendRow(tbl, 2, tf3, t3)
+    trendRow(tbl, 3, tf4, t4)
+    tbl.cell(0, 4, "Detected Pattern", text_color = color.white, text_size = size.small)
+    tbl.merge_cells(0, 4, 1, 4)
+    tbl.cell(0, 5, pattern, text_color = pattern == "None" ? bearCol : bullCol, text_size = size.small)
+    tbl.merge_cells(0, 5, 1, 5)
+
+//--- Alerts (fire on the touching tick; the condition cannot revert within the bar)
+alertcondition(buySignal, "Buy: demand block touched", "Buy: price touched a demand block")
+alertcondition(sellSignal, "Sell: supply block touched", "Sell: price touched a supply block")
