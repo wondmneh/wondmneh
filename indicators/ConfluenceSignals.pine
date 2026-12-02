@@ -1,0 +1,229 @@
+//@version=6
+// Confluence Signals: an original indicator built from the PUBLIC feature descriptions of
+// five-factor "confluence" signal suites (momentum, volume, volatility, structure, trend
+// bias; noise/range/volatility/trend filters; entry, stop and three targets; MTF dashboard).
+// It does not contain or reproduce any vendor's code, and its signals will differ from theirs.
+//
+// Why markers cannot repaint:
+//   * Buy/Sell markers and their levels are decided only when a bar CLOSES.
+//   * Structure uses pivots that are already confirmed.
+//   * Higher-timeframe values come from the last CLOSED higher-timeframe bar.
+indicator("Confluence Signals (non-repaint)", "Confluence", overlay = true, max_lines_count = 300, max_labels_count = 400)
+
+//--- Inputs
+sens      = input.float(2.5, "Sensitivity", minval = 0.5, step = 0.1, group = "Main trend", tooltip = "ATR multiple of the step line. Higher = fewer, later trend flips.")
+smoothLen = input.int(3, "Smooth tuner (length)", minval = 1, group = "Main trend", tooltip = "Smoothing of the price the step line follows. Higher = smoother, more delay.")
+atrLen    = input.int(14, "ATR length", minval = 1, group = "Main trend")
+
+noiseBars  = input.int(2, "Noise filter (bars the trend must hold)", minval = 1, group = "Filters", tooltip = "Scalping 1-3, swing 3-6.")
+rangeMult  = input.float(0.5, "Range filter (net move in ATRs, 0 = off)", minval = 0, step = 0.1, group = "Filters", tooltip = "Price must have moved at least this many ATRs over the lookback, which skips flat ranges.")
+rangeLen   = input.int(10, "Range filter lookback", minval = 1, group = "Filters")
+volatMult  = input.float(0.0, "Volatility filter (ATR vs its average, 0 = off)", minval = 0, step = 0.1, group = "Filters", tooltip = "ATR must be at least this multiple of its 100-bar average.")
+useTrendF  = input.bool(true, "Trend filter (EMA + slope)", group = "Filters")
+trendLen   = input.int(100, "Trend EMA length", minval = 2, group = "Filters")
+slopeMin   = input.float(0.0, "Slope threshold (ATRs per 5 bars)", minval = 0, step = 0.01, group = "Filters")
+useBias    = input.bool(true, "Higher-timeframe bias gates counter-trend markers", group = "Filters")
+biasTf     = input.timeframe("60", "Bias timeframe", group = "Filters")
+minStars   = input.int(3, "Minimum strength (stars out of 5)", minval = 0, maxval = 5, group = "Filters")
+
+showLevels = input.bool(true, "Show entry / SL / TP levels", group = "Levels")
+slMult     = input.float(1.5, "Stop distance (ATRs)", minval = 0.1, step = 0.1, group = "Levels")
+rr1        = input.float(1.0, "TP1 (R multiple)", minval = 0.1, step = 0.1, group = "Levels")
+rr2        = input.float(2.0, "TP2 (R multiple)", minval = 0.1, step = 0.1, group = "Levels")
+rr3        = input.float(3.0, "TP3 (R multiple)", minval = 0.1, step = 0.1, group = "Levels")
+
+showDash   = input.bool(true, "Show dashboard", group = "Display")
+colorBars  = input.bool(true, "Color candles by strength", group = "Display")
+fastLen    = input.int(20, "Dashboard EMA fast", minval = 1, group = "Display")
+slowLen    = input.int(50, "Dashboard EMA slow", minval = 2, group = "Display")
+bullCol    = input.color(#22c55e, "Bullish", group = "Display")
+bearCol    = input.color(#ef4444, "Bearish", group = "Display")
+
+//--- Higher-timeframe trend (last closed HTF bar, so it never repaints)
+trendPrev() =>
+    float f = ta.ema(close, fastLen)
+    float s = ta.ema(close, slowLen)
+    int t = f > s ? 1 : f < s ? -1 : 0
+    t[1]
+
+htf(string tf) =>
+    request.security(syminfo.tickerid, tf, trendPrev(), lookahead = barmerge.lookahead_on)
+
+int bias = htf(biasTf)
+int d5   = htf("5")
+int d15  = htf("15")
+int d30  = htf("30")
+int d60  = htf("60")
+int d240 = htf("240")
+int dD   = htf("D")
+
+//--- Main trend: ATR step line
+float atr   = ta.atr(atrLen)
+float basis = ta.ema(close, smoothLen)
+var float stepLine = na
+var int   dir      = 1
+
+if not na(atr)
+    float up = basis - sens * atr
+    float dn = basis + sens * atr
+    if na(stepLine)
+        stepLine := up
+    else if dir == 1
+        stepLine := math.max(stepLine, up)
+        if close < stepLine
+            dir := -1
+            stepLine := dn
+    else
+        stepLine := math.min(stepLine, dn)
+        if close > stepLine
+            dir := 1
+            stepLine := up
+
+bool flipped = dir != dir[1]
+int  heldFor = nz(ta.barssince(flipped), 100000) + 1
+
+//--- The five factors
+// 1. Momentum: volume-weighted price change
+float vol    = nz(volume) > 0 ? volume : 1.0
+float vwMom  = ta.ema(ta.change(close) * vol, 14) / ta.ema(vol, 14)
+// 2. Volume: above its recent baseline
+float volAvg = ta.sma(vol, 20)
+bool  volHigh = vol > volAvg
+// 3. Volatility: ATR expanding against its average
+float atrAvg = ta.sma(atr, 100)
+bool  atrExp = atr > atrAvg
+// 4. Structure: side of the last confirmed swing that a close has broken
+float ph = ta.pivothigh(high, 5, 5)
+float pl = ta.pivotlow(low, 5, 5)
+var float lastPH = na
+var float lastPL = na
+var int   structDir = 0
+if not na(ph)
+    lastPH := ph
+if not na(pl)
+    lastPL := pl
+if close > lastPH
+    structDir := 1
+if close < lastPL
+    structDir := -1
+// 5. Trend bias: higher timeframe
+
+int bullScore = (vwMom > 0 ? 1 : 0) + (volHigh ? 1 : 0) + (atrExp ? 1 : 0) + (structDir == 1 ? 1 : 0) + (bias == 1 ? 1 : 0)
+int bearScore = (vwMom < 0 ? 1 : 0) + (volHigh ? 1 : 0) + (atrExp ? 1 : 0) + (structDir == -1 ? 1 : 0) + (bias == -1 ? 1 : 0)
+
+//--- Filters
+float trendEma = ta.ema(close, trendLen)
+float slope    = (trendEma - trendEma[5]) / atr
+bool noiseOk   = heldFor >= noiseBars
+bool rangeOk   = rangeMult == 0 or math.abs(close - close[rangeLen]) >= rangeMult * atr
+bool volatOk   = volatMult == 0 or atr >= volatMult * atrAvg
+bool commonOk  = noiseOk and rangeOk and volatOk
+bool bullOk    = commonOk and (not useTrendF or (close > trendEma and slope >= slopeMin)) and (not useBias or bias >= 0) and bullScore >= minStars
+bool bearOk    = commonOk and (not useTrendF or (close < trendEma and slope <= -slopeMin)) and (not useBias or bias <= 0) and bearScore >= minStars
+
+//--- Markers: one per trend leg, on bar close only
+var int lastSig = 0
+if flipped
+    lastSig := 0
+
+bool buySignal  = barstate.isconfirmed and dir == 1 and bullOk and lastSig != 1
+bool sellSignal = barstate.isconfirmed and dir == -1 and bearOk and lastSig != -1
+
+stars(int n) =>
+    str.repeat("★", n) + str.repeat("☆", 5 - n)
+
+if buySignal
+    lastSig := 1
+    label.new(bar_index, low, "Buy\n" + stars(bullScore), yloc = yloc.belowbar, style = label.style_label_up, color = bullCol, textcolor = color.white, size = size.small, tooltip = "Strength " + str.tostring(bullScore) + "/5\nVolume " + str.tostring(vol / volAvg, "#.##") + "x average")
+if sellSignal
+    lastSig := -1
+    label.new(bar_index, high, "Sell\n" + stars(bearScore), yloc = yloc.abovebar, style = label.style_label_down, color = bearCol, textcolor = color.white, size = size.small, tooltip = "Strength " + str.tostring(bearScore) + "/5\nVolume " + str.tostring(vol / volAvg, "#.##") + "x average")
+
+//--- Reference levels for the latest marker (fixed at the signal bar's close)
+type Level
+    line  ln
+    label lb
+    float price
+
+var array<Level> levels = array.new<Level>()
+var int   tradeDir = 0
+var int   tradeBar = na
+var bool  hit1 = false
+var bool  hit2 = false
+var bool  hit3 = false
+
+addLevel(float price, string name, color c) =>
+    line ln = line.new(bar_index, price, bar_index + 1, price, color = c, style = name == "Entry" ? line.style_solid : line.style_dashed)
+    label lb = label.new(bar_index + 1, price, name + " " + str.tostring(price, format.mintick), style = label.style_label_left, color = color.new(c, 100), textcolor = c, size = size.small)
+    levels.push(Level.new(ln, lb, price))
+
+if buySignal or sellSignal
+    // Freeze the previous setup's labels where they are; keep its lines as history.
+    for lv in levels
+        lv.lb.delete()
+    levels.clear()
+    tradeDir := buySignal ? 1 : -1
+    tradeBar := bar_index
+    hit1 := false
+    hit2 := false
+    hit3 := false
+    if showLevels
+        float risk = slMult * atr
+        addLevel(close, "Entry", color.gray)
+        addLevel(close - tradeDir * risk, "SL", bearCol)
+        addLevel(close + tradeDir * rr1 * risk, "TP1", bullCol)
+        addLevel(close + tradeDir * rr2 * risk, "TP2", bullCol)
+        addLevel(close + tradeDir * rr3 * risk, "TP3", bullCol)
+
+bool slHit  = false
+bool tp1Hit = false
+bool tp2Hit = false
+bool tp3Hit = false
+
+if tradeDir != 0 and levels.size() == 5 and bar_index > tradeBar
+    for lv in levels
+        lv.ln.set_x2(bar_index)
+        lv.lb.set_x(bar_index + 1)
+    float slP = levels.get(1).price
+    // If stop and target sit inside the same bar, the stop is assumed to come first.
+    slHit := tradeDir == 1 ? low <= slP : high >= slP
+    if not slHit
+        tp1Hit := not hit1 and (tradeDir == 1 ? high >= levels.get(2).price : low <= levels.get(2).price)
+        tp2Hit := not hit2 and (tradeDir == 1 ? high >= levels.get(3).price : low <= levels.get(3).price)
+        tp3Hit := not hit3 and (tradeDir == 1 ? high >= levels.get(4).price : low <= levels.get(4).price)
+    hit1 := hit1 or tp1Hit
+    hit2 := hit2 or tp2Hit
+    hit3 := hit3 or tp3Hit
+    if slHit or hit3
+        tradeDir := 0
+
+//--- Visuals
+plot(stepLine, "Step line", color = dir == 1 ? bullCol : bearCol, linewidth = 2)
+plot(useTrendF ? trendEma : na, "Trend EMA", color = color.new(color.gray, 40))
+barcolor(colorBars ? color.from_gradient(dir == 1 ? bullScore : -bearScore, -5, 5, bearCol, bullCol) : na)
+
+dashRow(table tb, int row, string name, int t) =>
+    tb.cell(0, row, name, text_color = color.white, text_size = size.small)
+    tb.cell(1, row, t > 0 ? "BULLISH" : t < 0 ? "BEARISH" : "NEUTRAL", text_color = t > 0 ? bullCol : t < 0 ? bearCol : color.gray, text_size = size.small)
+
+var table dash = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 70), border_width = 1)
+if showDash and barstate.islast
+    dashRow(dash, 0, "5m", d5)
+    dashRow(dash, 1, "15m", d15)
+    dashRow(dash, 2, "30m", d30)
+    dashRow(dash, 3, "1H", d60)
+    dashRow(dash, 4, "4H", d240)
+    dashRow(dash, 5, "1D", dD)
+    int s = dir == 1 ? bullScore : bearScore
+    dash.cell(0, 6, "Strength", text_color = color.white, text_size = size.small)
+    dash.cell(1, 6, stars(s), text_color = dir == 1 ? bullCol : bearCol, text_size = size.small)
+    dash.cell(0, 7, "Marker", text_color = color.white, text_size = size.small)
+    dash.cell(1, 7, lastSig == 1 ? "BUY active" : lastSig == -1 ? "SELL active" : "Waiting", text_color = lastSig == 1 ? bullCol : lastSig == -1 ? bearCol : color.gray, text_size = size.small)
+
+//--- Alerts
+alertcondition(buySignal, "Buy signal", "Confluence Buy")
+alertcondition(sellSignal, "Sell signal", "Confluence Sell")
+alertcondition(tp1Hit, "TP1 hit", "TP1 hit")
+alertcondition(tp2Hit, "TP2 hit", "TP2 hit")
+alertcondition(tp3Hit, "TP3 hit", "TP3 hit")
+alertcondition(slHit, "Stop loss hit", "Stop loss hit")
