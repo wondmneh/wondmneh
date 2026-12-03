@@ -1,0 +1,407 @@
+//@version=6
+indicator("ICT OTE Fib - Auto Buy/Sell", shorttitle = "OTE Auto", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_bars_back = 500)
+
+// Automates the OTE fib setup (rules are mirrored for sells):
+//   1. Price breaks structure, then pulls back.
+//   2. The fib runs from the swing low (100%) to the new high (0%).
+//   3. The OTE zone is the 62%-79% retracement of that leg.
+//   4. The first touch is not an entry: wait for a bullish candle that closes inside the zone.
+//   5. Stop below the swing low, target the high. A close below the swing low cancels the setup.
+// Buys are only taken above the trend EMA and sells only below it.
+// Signals print on bar close only and never move afterwards.
+
+//--- Inputs
+const string G_STRUCT = "Structure"
+const string G_TREND  = "Trend filter"
+const string G_OTE    = "OTE zone and entry"
+const string G_TRADE  = "Stop and target"
+const string G_STYLE  = "Display"
+
+int    swingLenInput     = input.int(20, "Swing length (bars)", minval = 2, group = G_STRUCT, tooltip = "A pullback lasting at least this many bars counts as a new swing and re-anchors the fib. Lower it for more signals from smaller swings, raise it for fewer signals from larger swings.")
+float  minLegAtrInput    = input.float(2.0, "Minimum leg size (x ATR)", minval = 0.0, step = 0.5, group = G_STRUCT, tooltip = "Legs smaller than this are treated as noise and give no signal.")
+string sideInput         = input.string("Buy and Sell", "Signals", options = ["Buy and Sell", "Buy only", "Sell only"], group = G_STRUCT)
+
+string trendModeInput    = input.string("EMA", "Trend filter", options = ["EMA", "Off"], group = G_TREND, tooltip = "EMA: buy signals only while price closes above the EMA, sell signals only while it closes below. Off: signals in both directions.")
+int    emaLenInput       = input.int(100, "EMA length", minval = 2, group = G_TREND)
+bool   showEmaInput      = input.bool(true, "Show the EMA", group = G_TREND)
+
+float  oteStartInput     = input.float(0.62, "OTE zone start", minval = 0.05, maxval = 0.95, step = 0.01, group = G_OTE)
+float  oteEndInput       = input.float(0.79, "OTE zone end", minval = 0.05, maxval = 0.95, step = 0.01, group = G_OTE)
+bool   closeInsideInput  = input.bool(true, "Confirmation candle must close inside the zone", group = G_OTE, tooltip = "Off: the candle only has to trade into the zone and close in the trade direction without closing through the far side of the zone.")
+bool   skipFirstInput    = input.bool(true, "Never enter on the first-touch candle", group = G_OTE)
+bool   needFvgInput      = input.bool(false, "Require a fair value gap inside the zone", group = G_OTE)
+
+float  slBufInput        = input.float(0.1, "Stop buffer beyond the swing (x ATR)", minval = 0.0, step = 0.05, group = G_TRADE)
+float  tpExtInput        = input.float(0.0, "Target extension beyond the swing", minval = 0.0, step = 0.27, group = G_TRADE, tooltip = "0 targets the swing high/low itself. 0.27 or 0.62 target the fib extensions beyond it.")
+
+bool   showFibInput      = input.bool(true, "Show the pending setup (fib and OTE zone)", group = G_STYLE)
+bool   showFvgInput      = input.bool(true, "Show fair value gap inside the zone", group = G_STYLE)
+bool   showPastZoneInput = input.bool(true, "Keep the OTE zone of past signals", group = G_STYLE)
+bool   showTradesInput   = input.bool(true, "Show entry, stop and target", group = G_STYLE)
+bool   showOffInput      = input.bool(false, "Mark cancelled setups", group = G_STYLE)
+bool   showDashInput     = input.bool(true, "Show dashboard", group = G_STYLE)
+color  bullColorInput    = input.color(#2DD4BF, "Buy / target color", group = G_STYLE)
+color  bearColorInput    = input.color(#F87171, "Sell / stop color", group = G_STYLE)
+color  fvgColorInput     = input.color(#F5A623, "FVG color", group = G_STYLE)
+
+const int EXTEND_BARS      = 12
+const int MIN_TRADE_WIDTH  = 12
+const int MIN_CLOSED_WIDTH = 4
+const int MAX_LOOKBACK     = 400
+const int MAX_DRAW_BACK    = 4000
+const int MAX_GAPS         = 80
+
+float  oteNear   = math.min(oteStartInput, oteEndInput)
+float  oteFar    = math.max(oteStartInput, oteEndInput)
+bool   allowBuy  = sideInput != "Sell only"
+bool   allowSell = sideInput != "Buy only"
+bool   useTrend  = trendModeInput == "EMA"
+string oteText   = "OTE " + str.tostring(oteNear * 100, "#.#") + "-" + str.tostring(oteFar * 100, "#.#") + "%"
+
+//--- Types
+type Gap
+    float top
+    float bot
+    int   bar
+    int   dir
+
+type Trade
+    int   dir
+    int   bar
+    float entry
+    float sl
+    float tp
+    box   tpBox
+    box   slBox
+    line  entryLine
+    label tpLabel
+    label slLabel
+
+type LegArt
+    line  extLine
+    line  midLine
+    line  ancLine
+    box   oteBox
+    box   fvgBox
+    label extLabel
+    label midLabel
+    label oteLabel
+    label ancLabel
+
+//--- Drawing helpers
+f_forward(int d) => d == 1 ? high : low
+f_adverse(int d) => d == 1 ? low : high
+
+// Text beside a price level. Labels are used because text inside a narrow box gets cut off.
+f_tag(int x, float y, string txt, color textColor) =>
+    label.new(x, y, txt, style = label.style_label_left, color = color.new(chart.bg_color, 100), textcolor = textColor, size = size.small)
+
+method release(LegArt a) =>
+    a.extLine.delete()
+    a.midLine.delete()
+    a.ancLine.delete()
+    a.oteBox.delete()
+    a.fvgBox.delete()
+    a.extLabel.delete()
+    a.midLabel.delete()
+    a.oteLabel.delete()
+    a.ancLabel.delete()
+    a.extLine  := na
+    a.midLine  := na
+    a.ancLine  := na
+    a.oteBox   := na
+    a.fvgBox   := na
+    a.extLabel := na
+    a.midLabel := na
+    a.oteLabel := na
+    a.ancLabel := na
+    a
+
+// A setup that fired keeps only its zone, ended at the signal candle so it cannot overlap the trade boxes.
+method settle(LegArt a) =>
+    if showPastZoneInput
+        a.oteBox.set_right(bar_index)
+        a.oteBox := na
+    a.release()
+
+method draw(LegArt a, int legDirection, float ancP, int ancB, float extP, int extB, float zTop, float zBot, Gap gap) =>
+    int   right     = bar_index + EXTEND_BARS
+    // TradingView rejects drawings anchored too many bars in the past.
+    int   oldest    = bar_index - MAX_DRAW_BACK
+    int   legLeft   = math.max(ancB, oldest)
+    int   zoneLeft  = math.max(extB, oldest)
+    float mid       = (ancP + extP) / 2
+    float zoneMid   = (zTop + zBot) / 2
+    color zoneColor = legDirection == 1 ? bullColorInput : bearColorInput
+    color tagColor  = color.new(chart.fg_color, 25)
+    if na(a.extLine)
+        a.extLine  := line.new(legLeft, extP, right, extP, color = color.new(zoneColor, 40))
+        a.midLine  := line.new(legLeft, mid, right, mid, color = color.new(chart.fg_color, 60), style = line.style_dotted)
+        a.ancLine  := line.new(legLeft, ancP, right, ancP, color = color.new(zoneColor, 40))
+        a.oteBox   := box.new(zoneLeft, zTop, right, zBot, border_color = color.new(zoneColor, 40), bgcolor = color.new(zoneColor, 82))
+        a.extLabel := f_tag(right, extP, "0%", tagColor)
+        a.midLabel := f_tag(right, mid, "50%", tagColor)
+        a.oteLabel := f_tag(right, zoneMid, oteText, tagColor)
+        a.ancLabel := f_tag(right, ancP, "100%", tagColor)
+    else
+        a.extLine.set_xy1(legLeft, extP)
+        a.extLine.set_xy2(right, extP)
+        a.midLine.set_xy1(legLeft, mid)
+        a.midLine.set_xy2(right, mid)
+        a.ancLine.set_xy1(legLeft, ancP)
+        a.ancLine.set_xy2(right, ancP)
+        a.oteBox.set_lefttop(zoneLeft, zTop)
+        a.oteBox.set_rightbottom(right, zBot)
+        a.extLabel.set_xy(right, extP)
+        a.midLabel.set_xy(right, mid)
+        a.oteLabel.set_xy(right, zoneMid)
+        a.ancLabel.set_xy(right, ancP)
+    if na(gap) or not showFvgInput
+        a.fvgBox.delete()
+        a.fvgBox := na
+    else if na(a.fvgBox)
+        a.fvgBox := box.new(math.max(gap.bar - 1, oldest), gap.top, right, gap.bot, border_color = color.new(fvgColorInput, 40), bgcolor = color.new(fvgColorInput, 80), text = "FVG", text_color = fvgColorInput, text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_center)
+    else
+        a.fvgBox.set_lefttop(math.max(gap.bar - 1, oldest), gap.top)
+        a.fvgBox.set_rightbottom(right, gap.bot)
+    a
+
+f_openTrade(int tradeDir, float entry, float sl, float tp) =>
+    Trade trade = Trade.new(tradeDir, bar_index, entry, sl, tp)
+    if showTradesInput
+        int   right    = bar_index + MIN_TRADE_WIDTH
+        color tagColor = color.new(chart.fg_color, 10)
+        trade.tpBox     := box.new(bar_index, math.max(entry, tp), right, math.min(entry, tp), border_color = color.new(bullColorInput, 50), bgcolor = color.new(bullColorInput, 82))
+        trade.slBox     := box.new(bar_index, math.max(entry, sl), right, math.min(entry, sl), border_color = color.new(bearColorInput, 50), bgcolor = color.new(bearColorInput, 82))
+        trade.entryLine := line.new(bar_index, entry, right, entry, color = color.new(chart.fg_color, 30), style = line.style_dashed)
+        trade.tpLabel   := f_tag(right, tp, "Target " + str.tostring(tp, format.mintick), tagColor)
+        trade.slLabel   := f_tag(right, sl, "Stop " + str.tostring(sl, format.mintick), tagColor)
+    trade
+
+method stretch(Trade t) =>
+    int right = math.max(bar_index, t.bar + MIN_TRADE_WIDTH)
+    t.tpBox.set_right(right)
+    t.slBox.set_right(right)
+    t.entryLine.set_x2(right)
+    t.tpLabel.set_x(right)
+    t.slLabel.set_x(right)
+
+// A closed trade keeps a single box: the target side if it won, the stop side if it lost.
+method finish(Trade t, bool won) =>
+    int right = math.max(bar_index, t.bar + MIN_CLOSED_WIDTH)
+    if won
+        t.slBox.delete()
+        t.tpBox.set_right(right)
+    else
+        t.tpBox.delete()
+        t.slBox.set_right(right)
+    t.entryLine.delete()
+    t.tpLabel.delete()
+    t.slLabel.delete()
+    if showTradesInput
+        label.new(right, won ? t.tp : t.sl, won ? "✓" : "✕", style = label.style_label_left, color = color.new(chart.bg_color, 100), textcolor = won ? bullColorInput : bearColorInput, size = size.normal)
+
+//--- Market structure: one active leg at a time
+var int   legDir   = 0      // 1 = up-leg (buy setups), -1 = down-leg (sell setups)
+var float ancPrice = na     // 100% level: the swing the leg started from
+var int   ancBar   = na
+var float extPrice = na     // 0% level: the leg's extreme
+var int   extBar   = na
+var float pbPrice  = na     // deepest pullback since the extreme
+var int   pbBar    = na
+var bool  touched  = false  // price has reached the OTE zone
+var int   touchBar = na
+var bool  signaled = false  // one signal per leg
+
+float atr          = ta.atr(14)
+float trendEma     = ta.ema(close, emaLenInput)
+bool  legChanged   = false
+bool  setupOffBuy  = false
+bool  setupOffSell = false
+
+if legDir == 0
+    legDir   := close >= open ? 1 : -1
+    ancPrice := f_adverse(legDir)
+    ancBar   := bar_index
+    extPrice := f_forward(legDir)
+    extBar   := bar_index
+else
+    if legDir * (f_forward(legDir) - extPrice) > 0
+        // New extreme. A pullback that reached the zone or lasted a full swing becomes the new anchor.
+        if not na(pbPrice) and (touched or bar_index - extBar >= swingLenInput)
+            ancPrice   := pbPrice
+            ancBar     := pbBar
+            signaled   := false
+            legChanged := true
+        extPrice := f_forward(legDir)
+        extBar   := bar_index
+        pbPrice  := na
+        pbBar    := na
+        touched  := false
+        touchBar := na
+    else if na(pbPrice) or legDir * (f_adverse(legDir) - pbPrice) < 0
+        pbPrice := f_adverse(legDir)
+        pbBar   := bar_index
+
+    if legDir * (close - ancPrice) < 0
+        // Close beyond the swing: the setup is off and structure flips to the other side.
+        bool wasLive = touched and not signaled and math.abs(extPrice - ancPrice) >= minLegAtrInput * atr
+        setupOffBuy  := wasLive and legDir == 1 and allowBuy
+        setupOffSell := wasLive and legDir == -1 and allowSell
+        int   newDir    = -legDir
+        bool  barIsExt  = na(pbPrice) or pbBar == bar_index
+        float newExt    = barIsExt ? f_adverse(legDir) : pbPrice
+        int   newExtBar = barIsExt ? bar_index : pbBar
+        // The new leg's extreme can be an earlier wick, so rebuild its pullback from the bars after it.
+        float newPb     = na
+        int   newPbBar  = na
+        int   span      = math.min(bar_index - newExtBar, MAX_LOOKBACK)
+        if span > 0
+            for i = span - 1 to 0
+                float price = newDir == 1 ? low[i] : high[i]
+                if na(newPb) or newDir * (price - newPb) < 0
+                    newPb    := price
+                    newPbBar := bar_index - i
+        ancPrice   := extPrice
+        ancBar     := extBar
+        extPrice   := newExt
+        extBar     := newExtBar
+        pbPrice    := newPb
+        pbBar      := newPbBar
+        legDir     := newDir
+        touched    := false
+        touchBar   := na
+        signaled   := false
+        legChanged := true
+
+//--- OTE zone and trend
+float legRange = math.abs(extPrice - ancPrice)
+float zoneNear = extPrice - legDir * legRange * oteNear
+float zoneFar  = extPrice - legDir * legRange * oteFar
+float zoneTop  = math.max(zoneNear, zoneFar)
+float zoneBot  = math.min(zoneNear, zoneFar)
+bool  legOk    = legRange >= minLegAtrInput * atr
+bool  sideOk   = legDir == 1 ? allowBuy : allowSell
+bool  trendOk  = not useTrend or (legDir == 1 ? close > trendEma : close < trendEma)
+
+bool zoneTouch = false
+if not touched and bar_index > extBar and legDir * (f_adverse(legDir) - zoneNear) <= 0
+    touched   := true
+    touchBar  := bar_index
+    zoneTouch := legOk and sideOk and trendOk
+
+//--- Fair value gaps left by the leg
+var array<Gap> gaps = array.new<Gap>()
+if low > high[2]
+    gaps.push(Gap.new(low, high[2], bar_index - 1, 1))
+if high < low[2]
+    gaps.push(Gap.new(low[2], high, bar_index - 1, -1))
+if gaps.size() > MAX_GAPS
+    gaps.shift()
+
+Gap   zoneGap = na
+float overlap = 0.0
+if (showFvgInput or needFvgInput) and gaps.size() > 0
+    for i = gaps.size() - 1 to 0
+        Gap gap = gaps.get(i)
+        if gap.bar <= ancBar
+            break
+        if gap.dir == legDir and gap.bar <= extBar
+            float shared = math.min(gap.top, zoneTop) - math.max(gap.bot, zoneBot)
+            if shared > overlap
+                overlap := shared
+                zoneGap := gap
+
+//--- Open signals: follow each one to its stop or target
+var array<Trade> openTrades = array.new<Trade>()
+var int   wins   = 0
+var int   losses = 0
+var float netR   = 0.0
+
+if openTrades.size() > 0
+    for i = openTrades.size() - 1 to 0
+        Trade trade = openTrades.get(i)
+        if bar_index > trade.bar
+            bool hitSl = trade.dir * (f_adverse(trade.dir) - trade.sl) <= 0
+            bool hitTp = trade.dir * (f_forward(trade.dir) - trade.tp) >= 0
+            if hitSl or hitTp
+                // A candle that reaches both levels is counted as a loss.
+                bool won = not hitSl
+                if won
+                    wins += 1
+                    netR += math.abs(trade.tp - trade.entry) / math.abs(trade.entry - trade.sl)
+                else
+                    losses += 1
+                    netR -= 1
+                trade.finish(won)
+                openTrades.remove(i)
+            else
+                trade.stretch()
+
+//--- Entry: a candle in the trade direction closing inside the zone, after the first touch
+bool bodyOk     = legDir * (close - open) > 0
+bool closeOk    = closeInsideInput ? (close <= zoneTop and close >= zoneBot) : (legDir * (f_adverse(legDir) - zoneNear) <= 0 and legDir * (close - zoneFar) > 0)
+bool waitOk     = not skipFirstInput or bar_index > touchBar
+bool fvgOk      = not needFvgInput or not na(zoneGap)
+bool signal     = touched and not signaled and legOk and sideOk and trendOk and bodyOk and closeOk and waitOk and fvgOk and barstate.isconfirmed
+bool buySignal  = signal and legDir == 1
+bool sellSignal = signal and legDir == -1
+
+float stopLevel   = ancPrice - legDir * slBufInput * atr
+float targetLevel = extPrice + legDir * legRange * tpExtInput
+
+if signal
+    signaled := true
+    openTrades.push(f_openTrade(legDir, close, stopLevel, targetLevel))
+    alert((legDir == 1 ? "OTE BUY " : "OTE SELL ") + syminfo.ticker + " " + timeframe.period + " | entry " + str.tostring(close, format.mintick) + " | stop " + str.tostring(stopLevel, format.mintick) + " | target " + str.tostring(targetLevel, format.mintick), alert.freq_once_per_bar_close)
+
+//--- Fib and zone of the pending setup
+var LegArt art = LegArt.new()
+bool setupLive = showFibInput and legOk and sideOk and trendOk and bar_index > extBar and (signal or not signaled)
+if legChanged or not setupLive
+    art.release()
+if setupLive
+    art.draw(legDir, ancPrice, ancBar, extPrice, extBar, zoneTop, zoneBot, zoneGap)
+    if signal
+        art.settle()
+
+//--- Signals and alerts
+plot(useTrend and showEmaInput ? trendEma : na, "Trend EMA", color = color.new(close > trendEma ? bullColorInput : bearColorInput, 35), linewidth = 2)
+
+plotshape(buySignal, "Buy", shape.labelup, location.belowbar, bullColorInput, text = "BUY", textcolor = color.black, size = size.small)
+plotshape(sellSignal, "Sell", shape.labeldown, location.abovebar, bearColorInput, text = "SELL", textcolor = color.black, size = size.small)
+plotshape(showOffInput and setupOffBuy, "Buy setup off", shape.xcross, location.belowbar, bearColorInput, size = size.tiny)
+plotshape(showOffInput and setupOffSell, "Sell setup off", shape.xcross, location.abovebar, bearColorInput, size = size.tiny)
+
+alertcondition(buySignal, "OTE Buy", "OTE BUY {{ticker}} {{interval}}: bullish close inside the OTE zone at {{close}}")
+alertcondition(sellSignal, "OTE Sell", "OTE SELL {{ticker}} {{interval}}: bearish close inside the OTE zone at {{close}}")
+alertcondition(zoneTouch, "Price entered OTE zone", "{{ticker}} {{interval}}: price entered the OTE zone, wait for the confirmation close")
+alertcondition(setupOffBuy or setupOffSell, "OTE setup cancelled", "{{ticker}} {{interval}}: close beyond the swing, OTE setup is off")
+
+//--- Levels of the pending setup, readable in the Data Window
+bool levelsLive = legOk and sideOk and trendOk and (signal or not signaled)
+plot(levelsLive ? zoneTop : na, "OTE zone top", display = display.data_window, editable = false)
+plot(levelsLive ? zoneBot : na, "OTE zone bottom", display = display.data_window, editable = false)
+plot(levelsLive ? stopLevel : na, "Planned stop", display = display.data_window, editable = false)
+plot(levelsLive ? targetLevel : na, "Planned target", display = display.data_window, editable = false)
+
+//--- Dashboard
+var table dash = table.new(position.top_right, 2, 7, bgcolor = color.new(chart.bg_color, 10), border_color = color.new(chart.fg_color, 85), border_width = 1, frame_color = color.new(chart.fg_color, 70), frame_width = 1)
+
+f_row(int row, string name, string value, color valueColor) =>
+    dash.cell(0, row, name, text_color = color.new(chart.fg_color, 35), text_size = size.small, text_halign = text.align_left)
+    dash.cell(1, row, value, text_color = valueColor, text_size = size.small, text_halign = text.align_right)
+
+if showDashInput and barstate.islast
+    color  dirColor  = legDir == 1 ? bullColorInput : bearColorInput
+    bool   above     = close > trendEma
+    string trendText = useTrend ? "EMA " + str.tostring(emaLenInput) + (above ? ": price above, buys only" : ": price below, sells only") : "Filter off"
+    string status    = not sideOk ? "Side switched off" : not legOk ? "Leg too small" : signaled ? "Signal given, wait for next leg" : not trendOk ? "Against the trend, no signal" : touched ? (legDir == 1 ? "In zone, wait for bullish close" : "In zone, wait for bearish close") : "Waiting for pullback to OTE"
+    int    closed    = wins + losses
+    f_row(0, "Bias", legDir == 1 ? "Up-leg: looking to BUY" : "Down-leg: looking to SELL", dirColor)
+    f_row(1, "Trend", trendText, useTrend ? (above ? bullColorInput : bearColorInput) : chart.fg_color)
+    f_row(2, "Status", status, chart.fg_color)
+    f_row(3, "OTE zone", str.tostring(zoneBot, format.mintick) + " - " + str.tostring(zoneTop, format.mintick), dirColor)
+    f_row(4, "Stop / Target", str.tostring(stopLevel, format.mintick) + " / " + str.tostring(targetLevel, format.mintick), chart.fg_color)
+    f_row(5, "Closed signals", str.tostring(wins) + " target / " + str.tostring(losses) + " stop", chart.fg_color)
+    f_row(6, "Win rate / Net R", closed > 0 ? str.tostring(100.0 * wins / closed, "#.#") + "% / " + str.tostring(netR, "#.##") + "R" : "n/a", chart.fg_color)
