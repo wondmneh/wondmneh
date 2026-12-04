@@ -3,6 +3,7 @@
 #include <Trade/Trade.mqh>
 
 input double RiskPct      = 1.0;   // % of balance risked per trade
+input double MinLotMaxRiskPct = 10.0; // if RiskPct is too small for the minimum lot, still trade it up to this risk %
 input double StopK        = 15;    // stop = StopK x volatility
 input double Band         = 2;     // trend filter, x volatility
 input bool   LockOn       = true;  // profit lock
@@ -28,6 +29,7 @@ int OnInit()
    hS = iMA(_Symbol, _Period, SlowEMA, 0, MODE_EMA, PRICE_CLOSE);
    if(hF == INVALID_HANDLE || hS == INVALID_HANDLE) return INIT_FAILED;
    trade.SetExpertMagicNumber(Magic);
+   trade.SetTypeFillingBySymbol(_Symbol);   // default fill policy is rejected on some brokers
    return INIT_SUCCEEDED;
 }
 
@@ -109,15 +111,38 @@ void OnTick()
    double lossPerLot = dist / tickSize * tickVal;
    double lot = AccountInfoDouble(ACCOUNT_BALANCE) * RiskPct / 100.0 / lossPerLot;
    lot = MathMin(MathFloor(lot / step + 1e-9) * step, maxLot);
-   if(lot < minLot) return;            // minimum lot would exceed the risk limit
+   if(lot < minLot)
+   {
+      // small account: fall back to the minimum lot, as the simulator does, within a risk cap
+      double bal     = AccountInfoDouble(ACCOUNT_BALANCE);
+      double riskMin = bal > 0 ? minLot * lossPerLot / bal * 100.0 : 1e9;
+      if(riskMin > MinLotMaxRiskPct)
+      {
+         static datetime lastWarn = 0;
+         if(bar - lastWarn >= 86400)
+         {
+            lastWarn = bar;
+            PrintFormat("Signal skipped: minimum lot %.2f would risk %.1f%% of balance (stop distance %.2f). "
+                        "Use a larger deposit, a lower timeframe, a cent account, or raise MinLotMaxRiskPct.",
+                        minLot, riskMin, dist);
+         }
+         return;
+      }
+      lot = minLot;
+   }
 
    double price = dir > 0 ? ask : bid, margin;
    ENUM_ORDER_TYPE type = dir > 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    if(!OrderCalcMargin(type, _Symbol, lot, price, margin) ||
-      margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE)) return;
+      margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE))
+   {
+      Print("Signal skipped: not enough free margin for ", DoubleToString(lot, 2), " lot");
+      return;
+   }
 
    double sl = NormalizeDouble(price - dir * dist, _Digits);
    bool ok = dir > 0 ? trade.Buy(lot, _Symbol, 0, sl, 0)
                      : trade.Sell(lot, _Symbol, 0, sl, 0);
    if(ok) { GlobalVariableSet(DistKey(), dist); hadPos = true; }
+   else Print("Order failed: ", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
 }
