@@ -1,0 +1,60 @@
+//@version=6
+// Buyers vs Sellers zones - a recreation of the indicator shown in a TikTok clip
+// (@trading__life). Not the original code: the percentages are an approximation.
+indicator("Buyers vs Sellers Zones (recreation)", "BS Zones", overlay = true, max_bars_back = 1100)
+
+len      = input.int(100, "Lookback (bars)", minval = 5, maxval = 1000)
+method   = input.string("Bars", "Percent method", options = ["Bars", "Volume", "Range position"],
+     tooltip = "Bars: share of past closes above/below the current price.\nVolume: same, weighted by volume.\nRange position: where price sits between the lookback high and low.")
+extreme  = input.float(90.0, "Extreme level (%)", minval = 50, maxval = 100, step = 1)
+extend   = input.int(60, "Extend zones to the right (bars)", minval = 5, maxval = 400)
+showSig  = input.bool(true, "Show fade signals")
+buyCol   = input.color(color.new(#22ab57, 0), "Buyers colour")
+sellCol  = input.color(color.new(#f23645, 0), "Sellers colour")
+
+hh    = ta.highest(high, len)
+ll    = ta.lowest(low, len)
+hhOff = -ta.highestbars(high, len)
+llOff = -ta.lowestbars(low, len)
+
+float above = 0.0
+float below = 0.0
+for i = 1 to len - 1
+    w = method == "Volume" ? nz(volume[i], 1.0) : 1.0
+    if close[i] > close
+        above += w
+    else if close[i] < close
+        below += w
+
+total   = above + below
+sellers = method == "Range position" ? (hh > ll ? (hh - close) / (hh - ll) * 100 : 50.0) : total > 0 ? above / total * 100 : 50.0
+buyers  = 100 - sellers
+
+// Zones: red from price up to the lookback high, green from price down to the lookback low
+var box   redBox   = box.new(na, na, na, na, border_color = na, bgcolor = color.new(sellCol, 82))
+var box   greenBox = box.new(na, na, na, na, border_color = na, bgcolor = color.new(buyCol, 82))
+var label redLbl   = label.new(na, na, "", style = label.style_label_center, color = sellCol, textcolor = color.white, size = size.small)
+var label greenLbl = label.new(na, na, "", style = label.style_label_center, color = buyCol, textcolor = color.white, size = size.small)
+
+if bar_index >= len
+    right = bar_index + extend
+    box.set_lefttop(redBox, bar_index - hhOff, hh)
+    box.set_rightbottom(redBox, right, close)
+    box.set_lefttop(greenBox, bar_index - llOff, close)
+    box.set_rightbottom(greenBox, right, ll)
+    label.set_xy(redLbl, bar_index + extend / 2, (hh + close) / 2)
+    label.set_text(redLbl, "Sellers  " + str.tostring(sellers, "#.#") + "%")
+    label.set_xy(greenLbl, bar_index + extend / 2, (ll + close) / 2)
+    label.set_text(greenLbl, "Buyers  " + str.tostring(buyers, "#.#") + "%")
+
+// The clip's rule: price moves into the bigger zone, so fade the dominant side
+shortSig = barstate.isconfirmed and buyers >= extreme and buyers[1] < extreme
+longSig  = barstate.isconfirmed and sellers >= extreme and sellers[1] < extreme
+
+plotshape(showSig and shortSig, "Fade down", shape.triangledown, location.abovebar, sellCol, size = size.tiny)
+plotshape(showSig and longSig, "Fade up", shape.triangleup, location.belowbar, buyCol, size = size.tiny)
+plot(buyers, "Buyers %", display = display.data_window)
+plot(sellers, "Sellers %", display = display.data_window)
+
+alertcondition(shortSig, "Buyers extreme (expect down)", "Buyers share reached the extreme level")
+alertcondition(longSig, "Sellers extreme (expect up)", "Sellers share reached the extreme level")
