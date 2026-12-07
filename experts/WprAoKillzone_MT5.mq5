@@ -1,48 +1,60 @@
 //+------------------------------------------------------------------+
 //|                                           WprAoKillzone_MT5.mq5  |
 //|  Williams %R + Awesome Oscillator entries, traded only inside    |
-//|  the London / New York kill zones (SAST), with spread and ATR    |
-//|  filters, break-even, trailing stop and an on-chart panel.       |
+//|  the London / New York kill zones (SAST).                        |
+//|  v2: trades with momentum and the EMA trend, on closed bars,     |
+//|  with ATR-sized stops and risk-based lot size.                   |
 //+------------------------------------------------------------------+
-#property version   "1.00"
+#property version   "2.00"
 #property description "Williams %R + Awesome Oscillator kill-zone EA"
 
 #include <Trade/Trade.mqh>
 
+enum ENUM_SIGNAL_MODE
+  {
+   SIGNAL_MOMENTUM = 0,   // Momentum: buy %R above upper level, AO > 0
+   SIGNAL_PULLBACK = 1    // Pullback (v1): buy %R below lower level, AO > 0
+  };
+
 //==================== Inputs ====================
 input group "Trade"
-input double Lots                   = 0.10;
+input double RiskPercent            = 1.0;     // % of balance risked per trade (0 = use fixed Lots)
+input double Lots                   = 0.10;    // fixed lot, used when RiskPercent = 0
+input double MaxMinLotRiskPct       = 10.0;    // skip the trade if even the minimum lot risks more than this %
 input int    Slippage               = 3;       // max deviation, points
 input long   Magic                  = 987654;
-input bool   UseStopLoss            = true;
-input int    StopLoss               = 300;     // points
-input bool   UseTakeProfit          = true;
-input int    TakeProfit             = 300;     // points
-input int    TradesPerSignal        = 1;       // orders sent per signal (same direction only)
-input bool   OneTradePerBar         = false;   // true = no re-entry on the bar that already traded
 
 input group "Signal"
+input ENUM_SIGNAL_MODE SignalMode   = SIGNAL_MOMENTUM;
 input int    WPRPeriod              = 14;
-input double WPRBuyLevel            = -80.0;   // buy when %R is below this and AO > 0
-input double WPRSellLevel           = -20.0;   // sell when %R is above this and AO < 0
-input int    SignalShift            = 0;       // 0 = forming bar, 1 = last closed bar
+input double WPRUpperLevel          = -10.0;
+input double WPRLowerLevel          = -90.0;
+input bool   UseTrendFilter         = true;    // buy only above the EMA, sell only below it
+input int    TrendEMAPeriod         = 200;
+
+input group "Stops"
+input bool   UseATRStops            = true;    // true = ATR-sized stops, false = fixed points below
+input double StopATRMultiplier      = 2.0;     // stop loss = this x ATR(14)
+input double TakeProfitRR           = 2.0;     // take profit = this x stop distance (0 = no take profit)
+input int    StopLoss               = 300;     // points, used when UseATRStops = false
+input int    TakeProfit             = 300;     // points, used when UseATRStops = false
 
 input group "Trailing stop"
 input bool   UseTrailingStop        = false;
 input int    TrailingStop           = 150;     // points
 input int    TrailingStep           = 50;      // points
-input bool   UseAccountPercentTrail = true;    // trail by a share of balance instead of TrailingStop
+input bool   UseAccountPercentTrail = false;   // trail by a share of balance instead of TrailingStop
 input double TrailingAccountPercent = 25.0;    // % of balance the trail distance is worth
 
 input group "Break-even"
-input bool   UseBreakEven           = true;
+input bool   UseBreakEven           = false;
 input int    BreakEvenTriggerPips   = 50;
 input int    BreakEvenOffsetPips    = 0;
 
 input group "Filters"
 input bool   UseSpreadFilter        = true;
 input double MaxSpreadPips          = 30.0;
-input bool   UseATRFilter           = true;
+input bool   UseATRFilter           = false;   // 20 pips blocks every trade on forex M5/M15
 input double MinATRPips             = 20.0;
 
 input group "Sessions (South African time, GMT+2)"
@@ -61,6 +73,7 @@ input int    TesterServerGMTOffset  = 0;       // broker server GMT offset, used
 
 input group "Panel"
 input bool   ShowPanel              = true;
+input bool   LogSkippedSignals      = true;    // print why a signal was not traded
 
 //==================== Globals ====================
 #define PFX        "WAK_"
@@ -69,8 +82,8 @@ input bool   ShowPanel              = true;
 #define PANEL_ROWS 10
 
 CTrade   trade;
-int      hWPR = INVALID_HANDLE, hAO = INVALID_HANDLE, hATR = INVALID_HANDLE;
-datetime lastEntryBar = 0;
+int      hWPR = INVALID_HANDLE, hAO = INVALID_HANDLE, hATR = INVALID_HANDLE, hEMA = INVALID_HANDLE;
+datetime lastBar = 0;
 
 const string rowKeys[PANEL_ROWS] = {"Balance", "Equity", "Free margin", "Drawdown", "Open P/L",
                                     "Position", "Today P/L", "ATR(14)", "Spread", "Session"};
@@ -101,7 +114,7 @@ double ReadBuffer(const int handle, const int shift)
 
 double ATRPips()
   {
-   double atr = ReadBuffer(hATR, 0);
+   double atr = ReadBuffer(hATR, 1);
    if(atr == EMPTY_VALUE || atr <= 0.0)
       return 0.0;
    return atr / PipSize();
@@ -120,6 +133,43 @@ double NormalizeLot(double lot)
       lot = maxLot;
    int steps = (int)MathFloor((lot - minLot) / step + 1e-9);
    return NormalizeDouble(minLot + steps * step, 8);
+  }
+
+// Money lost by one lot when price moves against it by the given distance.
+double LossPerLot(const double priceDistance)
+  {
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickValue <= 0.0 || tickSize <= 0.0)
+      return 0.0;
+   return priceDistance / tickSize * tickValue;
+  }
+
+// Lot size for the stop distance; 0 means the trade is too big for the account.
+double LotsForRisk(const double stopDistance)
+  {
+   if(RiskPercent <= 0.0)
+      return NormalizeLot(Lots);
+
+   double lossPerLot = LossPerLot(stopDistance);
+   double balance    = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(lossPerLot <= 0.0 || balance <= 0.0)
+      return NormalizeLot(Lots);
+
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double lot    = balance * RiskPercent / 100.0 / lossPerLot;
+   if(lot < minLot)
+     {
+      double minLotRiskPct = minLot * lossPerLot / balance * 100.0;
+      if(minLotRiskPct > MaxMinLotRiskPct)
+        {
+         if(LogSkippedSignals)
+            PrintFormat("Signal skipped: minimum lot %.2f would risk %.1f%% of balance (limit %.1f%%)",
+                        minLot, minLotRiskPct, MaxMinLotRiskPct);
+         return 0.0;
+        }
+     }
+   return NormalizeLot(lot);
   }
 
 // Selects the position at index i and tells whether it belongs to this EA.
@@ -191,32 +241,49 @@ bool PassATRFilter()
    return !UseATRFilter || ATRPips() >= MinATRPips;
   }
 
-bool CanOpenNewTrade()
+// Returns an empty string when a new trade is allowed, otherwise the reason it is not.
+string BlockReason()
   {
-   return PassSpreadFilter() && PassATRFilter() && PassSessionFilter();
+   if(!PassSessionFilter())
+      return "outside the kill zones";
+   if(!PassSpreadFilter())
+      return StringFormat("spread %.1f pips above %.1f", SpreadPips(), MaxSpreadPips);
+   if(!PassATRFilter())
+      return StringFormat("ATR %.1f pips below %.1f", ATRPips(), MinATRPips);
+   return "";
   }
 
 //==================== Orders ====================
-bool OpenTrade(const bool isBuy)
+bool OpenTrade(const bool isBuy, const double atr)
   {
+   double stopDist = UseATRStops ? StopATRMultiplier * atr : StopLoss * _Point;
+   double tpDist   = UseATRStops ? TakeProfitRR * stopDist : TakeProfit * _Point;
+
+// keep the stop outside the broker's minimum distance and the current spread
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double sl = 0.0, tp = 0.0;
-
-   if(isBuy)
+   double minDist = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point + (ask - bid);
+   if(stopDist <= minDist)
      {
-      if(UseStopLoss)
-         sl = NormalizeDouble(bid - StopLoss * _Point, _Digits);
-      if(UseTakeProfit)
-         tp = NormalizeDouble(bid + TakeProfit * _Point, _Digits);
-      return trade.Buy(NormalizeLot(Lots), _Symbol, 0.0, sl, tp, "WprAo buy");
+      if(LogSkippedSignals)
+         PrintFormat("Signal skipped: stop distance %.5f is inside spread + broker minimum %.5f", stopDist, minDist);
+      return false;
      }
 
-   if(UseStopLoss)
-      sl = NormalizeDouble(ask + StopLoss * _Point, _Digits);
-   if(UseTakeProfit)
-      tp = NormalizeDouble(ask - TakeProfit * _Point, _Digits);
-   return trade.Sell(NormalizeLot(Lots), _Symbol, 0.0, sl, tp, "WprAo sell");
+   double lot = LotsForRisk(stopDist);
+   if(lot <= 0.0)
+      return false;
+
+   double price = isBuy ? ask : bid;
+   double dir   = isBuy ? 1.0 : -1.0;
+   double sl    = NormalizeDouble(price - dir * stopDist, _Digits);
+   double tp    = (tpDist > minDist) ? NormalizeDouble(price + dir * tpDist, _Digits) : 0.0;
+
+   bool ok = isBuy ? trade.Buy(lot, _Symbol, 0.0, sl, tp, "WprAo buy")
+                   : trade.Sell(lot, _Symbol, 0.0, sl, tp, "WprAo sell");
+   if(!ok)
+      PrintFormat("Order failed: %d %s", trade.ResultRetcode(), trade.ResultRetcodeDescription());
+   return ok;
   }
 
 // Moves the stop only when the broker's minimum stop distance allows it.
@@ -284,13 +351,10 @@ void ApplyBreakEven()
 // Price distance at which the given volume would lose (or gain) moneyAmount.
 double MoneyToPriceDistance(const double moneyAmount, const double volume)
   {
-   if(moneyAmount <= 0.0 || volume <= 0.0)
+   double lossPerLot = LossPerLot(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE));
+   if(moneyAmount <= 0.0 || volume <= 0.0 || lossPerLot <= 0.0)
       return 0.0;
-   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   if(tickValue <= 0.0 || tickSize <= 0.0)
-      return 0.0;
-   return moneyAmount / (tickValue * volume) * tickSize;
+   return moneyAmount / (lossPerLot * volume) * SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
   }
 
 void ApplyTrailingStop()
@@ -473,13 +537,49 @@ void UpdatePanel()
    ChartRedraw(0);
   }
 
+//==================== Signal ====================
+// Reads the last closed bar. Returns +1 to buy, -1 to sell, 0 for no signal.
+int ReadSignal(double &atr)
+  {
+   double wpr = ReadBuffer(hWPR, 1);
+   double ao  = ReadBuffer(hAO, 1);
+   atr        = ReadBuffer(hATR, 1);
+   if(wpr == EMPTY_VALUE || ao == EMPTY_VALUE || atr == EMPTY_VALUE || atr <= 0.0)
+      return 0;
+
+   bool buy, sell;
+   if(SignalMode == SIGNAL_MOMENTUM)
+     {
+      buy  = (wpr > WPRUpperLevel && ao > 0.0);
+      sell = (wpr < WPRLowerLevel && ao < 0.0);
+     }
+   else
+     {
+      buy  = (wpr < WPRLowerLevel && ao > 0.0);
+      sell = (wpr > WPRUpperLevel && ao < 0.0);
+     }
+
+   if(UseTrendFilter)
+     {
+      double ema   = ReadBuffer(hEMA, 1);
+      double close = iClose(_Symbol, PERIOD_CURRENT, 1);
+      if(ema == EMPTY_VALUE)
+         return 0;
+      buy  = buy && close > ema;
+      sell = sell && close < ema;
+     }
+
+   return buy ? 1 : sell ? -1 : 0;
+  }
+
 //==================== EA lifecycle ====================
 int OnInit()
   {
    hWPR = iWPR(_Symbol, PERIOD_CURRENT, WPRPeriod);
    hAO  = iAO(_Symbol, PERIOD_CURRENT);
    hATR = iATR(_Symbol, PERIOD_CURRENT, 14);
-   if(hWPR == INVALID_HANDLE || hAO == INVALID_HANDLE || hATR == INVALID_HANDLE)
+   hEMA = iMA(_Symbol, PERIOD_CURRENT, TrendEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   if(hWPR == INVALID_HANDLE || hAO == INVALID_HANDLE || hATR == INVALID_HANDLE || hEMA == INVALID_HANDLE)
      {
       Print("Failed to create indicator handles");
       return INIT_FAILED;
@@ -505,6 +605,7 @@ void OnDeinit(const int reason)
    IndicatorRelease(hWPR);
    IndicatorRelease(hAO);
    IndicatorRelease(hATR);
+   IndicatorRelease(hEMA);
   }
 
 void OnTimer()
@@ -514,27 +615,30 @@ void OnTimer()
 
 void OnTick()
   {
-   double wpr = ReadBuffer(hWPR, SignalShift);
-   double ao  = ReadBuffer(hAO, SignalShift);
-
-   if(wpr != EMPTY_VALUE && ao != EMPTY_VALUE)
-     {
-      bool buySignal  = (wpr < WPRBuyLevel && ao > 0.0);
-      bool sellSignal = (wpr > WPRSellLevel && ao < 0.0);
-      datetime bar    = iTime(_Symbol, PERIOD_CURRENT, 0);
-      bool barFree    = !OneTradePerBar || bar != lastEntryBar;
-
-      // No hedging: a new signal is taken only when this EA is flat.
-      if((buySignal || sellSignal) && barFree && CountOwnPositions() == 0 && CanOpenNewTrade())
-        {
-         for(int n = 0; n < TradesPerSignal; n++)
-            if(OpenTrade(buySignal))
-               lastEntryBar = bar;
-        }
-     }
-
    ApplyBreakEven();
    ApplyTrailingStop();
+
+// Entries are decided once per bar, from the bar that just closed.
+   datetime bar = iTime(_Symbol, PERIOD_CURRENT, 0);
+   if(bar == lastBar)
+      return;
+   lastBar = bar;
+
+   double atr = 0.0;
+   int signal = ReadSignal(atr);
+   if(signal == 0 || CountOwnPositions() > 0)
+      return;
+
+   string reason = BlockReason();
+   if(reason != "")
+     {
+      // session skips are routine, so only the other filters are reported
+      if(LogSkippedSignals && PassSessionFilter())
+         Print("Signal skipped: ", reason);
+      return;
+     }
+
+   OpenTrade(signal > 0, atr);
   }
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
