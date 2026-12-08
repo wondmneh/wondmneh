@@ -2,13 +2,16 @@
 // Recreation of the arrow indicator shown in the "No More Losses Indicator" clip (MT4, EURUSD M30).
 // Fitted against the clip: arrows sit on SMA(low, 5) in an up trend and on SMA(high, 5) in a down trend;
 // the trend flips when the close leaves an SMA(high/low, 12) channel.
-indicator("Trend Arrows (No More Losses recreation)", shorttitle = "NML Arrows", overlay = true)
+indicator("Trend Arrows (No More Losses recreation)", shorttitle = "NML Arrows", overlay = true, max_lines_count = 500, max_labels_count = 500)
 
 lineLen     = input.int(5, "Arrow line length", minval = 1, tooltip = "Up arrows follow the average of the last N lows, down arrows the average of the last N highs.")
 trendLen    = input.int(12, "Trend channel length", minval = 1, tooltip = "Trend turns up when the close is above the average of the last N highs, down when it is below the average of the last N lows.")
 confirmOnly = input.bool(true, "Use closed bars only (no repaint)")
 drawBack    = input.int(0, "Draw arrows N bars back", minval = 0, maxval = 10, tooltip = "0 = honest: the arrow appears on the bar that produced it. 2 = the look in the clip, where the colour changes two bars before price breaks out. With 2, every new arrow is painted two bars in the past, so it cannot be traded at the price where it is drawn.")
 showSignals = input.bool(true, "Show BUY / SELL labels on trend change")
+showEntry   = input.bool(true, "Draw a line at the exact buy / sell price")
+showVert    = input.bool(true, "Draw a vertical line on the buy / sell bar")
+showPrice   = input.bool(true, "Show the entry price next to the line")
 upColor     = input.color(color.new(#0a8f3c, 0), "Up colour")
 dnColor     = input.color(color.new(#e0102a, 0), "Down colour")
 
@@ -34,6 +37,20 @@ sell = trend == -1 and trend[1] == 1
 
 plotshape(showSignals and buy, title = "BUY", style = shape.labelup, location = location.belowbar, color = upColor, text = "BUY", textcolor = color.white, size = size.tiny)
 plotshape(showSignals and sell, title = "SELL", style = shape.labeldown, location = location.abovebar, color = dnColor, text = "SELL", textcolor = color.white, size = size.tiny)
+
+// The signal is known only when the flip bar closes, so the entry price is that bar's close.
+var line entryLine = na
+if (buy or sell) and barstate.isconfirmed
+    c = buy ? upColor : dnColor
+    if showEntry
+        entryLine := line.new(bar_index, close, bar_index + 1, close, color = c, width = 2)
+    if showVert
+        line.new(bar_index, low, bar_index, high, extend = extend.both, color = color.new(c, 40), style = line.style_dotted)
+    if showPrice
+        label.new(bar_index, close, (buy ? "BUY " : "SELL ") + str.tostring(close, format.mintick), style = label.style_label_right, color = c, textcolor = color.white, size = size.small)
+else if not na(entryLine)
+    // Stretch the price line until the next signal replaces it.
+    line.set_x2(entryLine, bar_index)
 
 plot(trend, title = "Trend (1 up, -1 down)", display = display.data_window)
 
