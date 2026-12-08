@@ -1,0 +1,93 @@
+//@version=6
+// Trend line + pullback arrows in the style of the "Money Magnet Indicator" clip (MT4, XAUAUD M5).
+// Not the original formula: the clip shows a slow line (red above price in a down trend, green below in an up trend)
+// and arrows on the small swing highs / lows that form against that trend. This script builds the same picture
+// from rules that only use closed bars, and adds the entry, stop and target of each signal.
+indicator("Trend Pullback Arrows (Money Magnet style)", shorttitle = "TP Arrows", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+fastLen   = input.int(50, "Fast EMA", minval = 1, group = "Trend")
+slowLen   = input.int(200, "Slow EMA (the trend line)", minval = 2, group = "Trend", tooltip = "Down trend: fast EMA below slow EMA and price below the slow EMA. Up trend: the opposite. Otherwise no trend, no line and no signals.")
+leftBars  = input.int(3, "Swing: bars to the left", minval = 1, group = "Pullback")
+rightBars = input.int(2, "Swing: bars to the right", minval = 1, group = "Pullback", tooltip = "A swing high needs this many lower highs after it. The signal exists only when the last of them closes, so the entry is that many bars after the swing.")
+minRisk   = input.float(1.0, "Skip if stop is closer than N x ATR(14)", minval = 0, step = 0.1, group = "Pullback")
+rr        = input.float(3.0, "Target = N x risk", minval = 0.1, step = 0.5, group = "Trade lines")
+atSwing   = input.bool(true, "Draw the arrow on the swing bar (clip look)", group = "Display", tooltip = "On: the arrow is painted on the swing high / low itself, a few bars before the signal existed. Off: the arrow is on the bar where the signal appeared. The entry line is always at the real entry.")
+showLines = input.bool(true, "Draw entry, stop and target lines", group = "Display")
+showRes   = input.bool(true, "Label each closed trade (+R / -1R)", group = "Display")
+upColor   = input.color(color.new(#0a8f3c, 0), "Up colour", group = "Display")
+dnColor   = input.color(color.new(#e0102a, 0), "Down colour", group = "Display")
+
+fast  = ta.ema(close, fastLen)
+slow  = ta.ema(close, slowLen)
+trend = fast > slow and close > slow ? 1 : fast < slow and close < slow ? -1 : 0
+
+plot(trend == 1 ? slow : na, title = "Trend line (up)", color = upColor, linewidth = 2, style = plot.style_linebr)
+plot(trend == -1 ? slow : na, title = "Trend line (down)", color = dnColor, linewidth = 2, style = plot.style_linebr)
+
+// Swing high / low that is strictly beyond every bar in its window, known rightBars bars later.
+swingH = high[rightBars]
+swingL = low[rightBars]
+hiRight = ta.highest(high, rightBars)
+hiLeft  = ta.highest(high, leftBars)
+loRight = ta.lowest(low, rightBars)
+loLeft  = ta.lowest(low, leftBars)
+isHigh  = swingH > hiRight and swingH > hiLeft[rightBars + 1]
+isLow   = swingL < loRight and swingL < loLeft[rightBars + 1]
+atr    = ta.atr(14)
+
+var int   pos    = 0
+var float entry  = na
+var float stop   = na
+var float target = na
+var line  lEntry = na
+var line  lStop  = na
+var line  lTgt   = na
+
+sellSig = false
+buySig  = false
+float result = na
+
+if pos != 0
+    // Stop is checked first, so a bar that touches both counts as a loss.
+    hitStop = pos == 1 ? low <= stop : high >= stop
+    hitTgt  = pos == 1 ? high >= target : low <= target
+    if showLines and not na(lEntry)
+        line.set_x2(lEntry, bar_index)
+        line.set_x2(lStop, bar_index)
+        line.set_x2(lTgt, bar_index)
+    if hitStop or hitTgt
+        result := hitStop ? -1.0 : rr
+        if showRes and barstate.isconfirmed
+            label.new(bar_index, hitStop ? stop : target, hitStop ? "-1R" : "+" + str.tostring(rr) + "R", style = pos == 1 == hitStop ? label.style_label_up : label.style_label_down, color = hitStop ? dnColor : upColor, textcolor = color.white, size = size.tiny)
+        pos := 0
+        lEntry := na
+else if barstate.isconfirmed
+    sellRisk = swingH - close
+    buyRisk  = close - swingL
+    if trend == -1 and isHigh and sellRisk > minRisk * atr
+        sellSig := true
+        pos := -1
+        entry := close
+        stop := swingH
+        target := close - rr * sellRisk
+    else if trend == 1 and isLow and buyRisk > minRisk * atr
+        buySig := true
+        pos := 1
+        entry := close
+        stop := swingL
+        target := close + rr * buyRisk
+    if (sellSig or buySig) and showLines
+        lEntry := line.new(bar_index, entry, bar_index + 1, entry, color = sellSig ? dnColor : upColor, width = 2)
+        lStop  := line.new(bar_index, stop, bar_index + 1, stop, color = color.new(dnColor, 30), style = line.style_dashed)
+        lTgt   := line.new(bar_index, target, bar_index + 1, target, color = color.new(upColor, 30), style = line.style_dashed)
+        label.new(bar_index, entry, (sellSig ? "SELL " : "BUY ") + str.tostring(entry, format.mintick), style = label.style_label_right, color = sellSig ? dnColor : upColor, textcolor = color.white, size = size.small)
+
+arrowOffset = atSwing ? -rightBars : 0
+plotshape(sellSig, title = "Sell arrow", style = shape.arrowdown, location = location.abovebar, color = dnColor, size = size.normal, offset = arrowOffset)
+plotshape(buySig, title = "Buy arrow", style = shape.arrowup, location = location.belowbar, color = upColor, size = size.normal, offset = arrowOffset)
+
+plot(result, title = "Closed trade result (R)", display = display.data_window)
+plot(pos, title = "Position (1 long, -1 short, 0 out)", display = display.data_window)
+
+alertcondition(buySig, title = "Buy", message = "{{ticker}} {{interval}}: BUY at {{close}}")
+alertcondition(sellSig, title = "Sell", message = "{{ticker}} {{interval}}: SELL at {{close}}")
