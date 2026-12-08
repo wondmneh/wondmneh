@@ -8,7 +8,11 @@ lineLen     = input.int(5, "Arrow line length", minval = 1, tooltip = "Up arrows
 trendLen    = input.int(12, "Trend channel length", minval = 1, tooltip = "Trend turns up when the close is above the average of the last N highs, down when it is below the average of the last N lows.")
 confirmOnly = input.bool(true, "Use closed bars only (no repaint)")
 drawBack    = input.int(0, "Draw arrows N bars back", minval = 0, maxval = 10, tooltip = "0 = honest: the arrow appears on the bar that produced it. 2 = the look in the clip, where the colour changes two bars before price breaks out. With 2, every new arrow is painted two bars in the past, so it cannot be traded at the price where it is drawn.")
-showSignals = input.bool(true, "Show BUY / SELL labels on trend change")
+useFilter   = input.bool(true, "Skip signals in a ranging market", group = "Ranging filter")
+chopLen     = input.int(20, "Choppiness length", minval = 2, group = "Ranging filter")
+chopMax     = input.float(50.0, "Trade only when choppiness is below", minval = 1, maxval = 100, step = 1, group = "Ranging filter", tooltip = "Choppiness Index: near 100 = sideways, near 0 = straight trend. Lower values skip more signals.")
+flatColor   = input.color(color.new(color.gray, 30), "Arrow colour while out of the market", group = "Ranging filter")
+showSignals = input.bool(true, "Show BUY / SELL / EXIT labels")
 showEntry   = input.bool(true, "Draw a line at the exact buy / sell price")
 showVert    = input.bool(true, "Draw a vertical line on the buy / sell bar")
 showPrice   = input.bool(true, "Show the entry price next to the line")
@@ -29,30 +33,50 @@ else if close < chLow
 // On a bar that is still forming, keep the last closed bar's trend so nothing flickers.
 trend = confirmOnly and not barstate.isconfirmed ? nz(rawTrend[1]) : rawTrend
 
-plotshape(trend == 1 ? lineUp[drawBack] : na, title = "Up arrows", style = shape.arrowup, location = location.absolute, color = upColor, size = size.small, offset = -drawBack)
-plotshape(trend == -1 ? lineDn[drawBack] : na, title = "Down arrows", style = shape.arrowdown, location = location.absolute, color = dnColor, size = size.small, offset = -drawBack)
+// Choppiness Index: how much of the last N bars' travel was sideways.
+chop     = 100 * math.log10(math.sum(ta.tr(true), chopLen) / (ta.highest(high, chopLen) - ta.lowest(low, chopLen))) / math.log10(chopLen)
+trending = not useFilter or chop < chopMax
 
-buy  = trend == 1 and trend[1] == -1
-sell = trend == -1 and trend[1] == 1
+// A colour change is traded only if the market is trending on that bar; the opposite colour change always closes the trade.
+flip = trend != trend[1] and trend[1] != 0
+var int pos = 0
+if flip
+    pos := trending ? trend : 0
+
+buy     = flip and pos == 1
+sell    = flip and pos == -1
+exitSig = flip and pos == 0 and pos[1] != 0
+
+plotshape(trend == 1 ? lineUp[drawBack] : na, title = "Up arrows", style = shape.arrowup, location = location.absolute, color = pos == 0 ? flatColor : upColor, size = size.small, offset = -drawBack)
+plotshape(trend == -1 ? lineDn[drawBack] : na, title = "Down arrows", style = shape.arrowdown, location = location.absolute, color = pos == 0 ? flatColor : dnColor, size = size.small, offset = -drawBack)
 
 plotshape(showSignals and buy, title = "BUY", style = shape.labelup, location = location.belowbar, color = upColor, text = "BUY", textcolor = color.white, size = size.tiny)
 plotshape(showSignals and sell, title = "SELL", style = shape.labeldown, location = location.abovebar, color = dnColor, text = "SELL", textcolor = color.white, size = size.tiny)
+plotshape(showSignals and exitSig and pos[1] == 1, title = "EXIT long", style = shape.xcross, location = location.abovebar, color = flatColor, text = "EXIT", textcolor = flatColor, size = size.tiny)
+plotshape(showSignals and exitSig and pos[1] == -1, title = "EXIT short", style = shape.xcross, location = location.belowbar, color = flatColor, text = "EXIT", textcolor = flatColor, size = size.tiny)
 
 // The signal is known only when the flip bar closes, so the entry price is that bar's close.
 var line entryLine = na
-if (buy or sell) and barstate.isconfirmed
-    c = buy ? upColor : dnColor
-    if showEntry
-        entryLine := line.new(bar_index, close, bar_index + 1, close, color = c, width = 2)
-    if showVert
-        line.new(bar_index, low, bar_index, high, extend = extend.both, color = color.new(c, 40), style = line.style_dotted)
-    if showPrice
-        label.new(bar_index, close, (buy ? "BUY " : "SELL ") + str.tostring(close, format.mintick), style = label.style_label_right, color = c, textcolor = color.white, size = size.small)
+if flip and barstate.isconfirmed
+    // The price line of the previous trade ends on the bar that closes it.
+    if not na(entryLine)
+        line.set_x2(entryLine, bar_index)
+        entryLine := na
+    if buy or sell
+        c = buy ? upColor : dnColor
+        if showEntry
+            entryLine := line.new(bar_index, close, bar_index + 1, close, color = c, width = 2)
+        if showVert
+            line.new(bar_index, low, bar_index, high, extend = extend.both, color = color.new(c, 40), style = line.style_dotted)
+        if showPrice
+            label.new(bar_index, close, (buy ? "BUY " : "SELL ") + str.tostring(close, format.mintick), style = label.style_label_right, color = c, textcolor = color.white, size = size.small)
 else if not na(entryLine)
-    // Stretch the price line until the next signal replaces it.
     line.set_x2(entryLine, bar_index)
 
 plot(trend, title = "Trend (1 up, -1 down)", display = display.data_window)
+plot(pos, title = "Position (1 long, -1 short, 0 out)", display = display.data_window)
+plot(chop, title = "Choppiness", display = display.data_window)
 
-alertcondition(buy, title = "Trend turned up", message = "{{ticker}} {{interval}}: trend turned UP at {{close}}")
-alertcondition(sell, title = "Trend turned down", message = "{{ticker}} {{interval}}: trend turned DOWN at {{close}}")
+alertcondition(buy, title = "Buy", message = "{{ticker}} {{interval}}: BUY at {{close}}")
+alertcondition(sell, title = "Sell", message = "{{ticker}} {{interval}}: SELL at {{close}}")
+alertcondition(exitSig, title = "Exit (ranging, no new trade)", message = "{{ticker}} {{interval}}: EXIT at {{close}}, market ranging")
