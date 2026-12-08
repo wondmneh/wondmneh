@@ -1,0 +1,62 @@
+//@version=6
+// Recreation of the arrows in the "100 Pips Scalping Indicator" clip (MT4, XAUUSD H1, 19 Nov - 7 Dec 2026).
+// Fitted against the clip: an up arrow sits on a candle whose low is below the lows of the 10 candles before it
+// and the 8 candles after it; a down arrow is the mirror image on highs. The arrow therefore only becomes known
+// 8 candles after the candle it is painted on. The entry line marks where the signal really appeared.
+indicator("Swing Arrows (100 Pips Scalping recreation)", shorttitle = "Swing Arrows", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+leftBars  = input.int(10, "Candles before the swing", minval = 1, group = "Swing")
+rightBars = input.int(8, "Candles after the swing (confirmation delay)", minval = 1, group = "Swing", tooltip = "The arrow cannot exist until this many candles have closed after the swing. Smaller = earlier but many more false arrows.")
+atSwing   = input.bool(true, "Paint the arrow on the swing candle (clip look)", group = "Display", tooltip = "On: the arrow is painted back on the swing high / low, like the clip. Off: the arrow is painted on the candle where the signal actually appeared.")
+showEntry = input.bool(true, "Draw a line at the real entry price", group = "Display")
+showVert  = input.bool(true, "Draw a vertical line on the real entry candle", group = "Display")
+showPrice = input.bool(true, "Show the entry price next to the line", group = "Display")
+showLink  = input.bool(true, "Connect each arrow to its real entry", group = "Display")
+upColor   = input.color(color.new(#0a8f3c, 0), "Up colour", group = "Display")
+dnColor   = input.color(color.new(#e0102a, 0), "Down colour", group = "Display")
+
+// Strict swing test, evaluated rightBars candles after the swing candle.
+swingH  = high[rightBars]
+swingL  = low[rightBars]
+hiRight = ta.highest(high, rightBars)
+hiLeft  = ta.highest(high, leftBars)
+loRight = ta.lowest(low, rightBars)
+loLeft  = ta.lowest(low, leftBars)
+isHigh  = barstate.isconfirmed and swingH > hiRight and swingH > hiLeft[rightBars + 1]
+isLow   = barstate.isconfirmed and swingL < loRight and swingL < loLeft[rightBars + 1]
+
+arrowOffset = atSwing ? -rightBars : 0
+plotshape(isHigh, title = "Down arrow", style = shape.arrowdown, location = location.abovebar, color = dnColor, size = size.normal, offset = arrowOffset)
+plotshape(isLow, title = "Up arrow", style = shape.arrowup, location = location.belowbar, color = upColor, size = size.normal, offset = arrowOffset)
+
+// Position follows the arrows: a new entry only when the arrow points the other way.
+var int pos = 0
+buy  = isLow and pos != 1
+sell = isHigh and pos != -1 and not buy
+if buy
+    pos := 1
+else if sell
+    pos := -1
+
+var line entryLine = na
+if buy or sell
+    c = buy ? upColor : dnColor
+    if showLink
+        line.new(bar_index - rightBars, buy ? swingL : swingH, bar_index, close, color = color.new(c, 50), style = line.style_dotted)
+    if showEntry
+        entryLine := line.new(bar_index, close, bar_index + 1, close, color = c, width = 2)
+    if showVert
+        line.new(bar_index, low, bar_index, high, extend = extend.both, color = color.new(c, 60), style = line.style_dotted)
+    if showPrice
+        label.new(bar_index, close, (buy ? "BUY " : "SELL ") + str.tostring(close, format.mintick), style = label.style_label_right, color = c, textcolor = color.white, size = size.small)
+else if not na(entryLine)
+    // Stretch the price line until the next entry replaces it.
+    line.set_x2(entryLine, bar_index)
+
+plotshape(buy, title = "Real BUY candle", style = shape.triangleup, location = location.belowbar, color = upColor, size = size.tiny)
+plotshape(sell, title = "Real SELL candle", style = shape.triangledown, location = location.abovebar, color = dnColor, size = size.tiny)
+plot(pos, title = "Position (1 long, -1 short)", display = display.data_window)
+
+alertcondition(buy, title = "Buy", message = "{{ticker}} {{interval}}: BUY at {{close}} (swing low confirmed)")
+alertcondition(sell, title = "Sell", message = "{{ticker}} {{interval}}: SELL at {{close}} (swing high confirmed)")
+alertcondition(isLow or isHigh, title = "Any arrow", message = "{{ticker}} {{interval}}: swing arrow confirmed at {{close}}")
